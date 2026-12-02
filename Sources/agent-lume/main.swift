@@ -9,7 +9,27 @@ private func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
-private let version = "1.1.0"
+private let version = "1.2.0"
+
+/// Session id used by `agent-lume awake` leases.
+private func defaultSessionID() -> String {
+    if let session = ProcessInfo.processInfo.environment["AGENT_LUME_SESSION"], !session.isEmpty {
+        return session
+    }
+    return "default"
+}
+
+private func batteryLine(_ snapshot: PowerSnapshot) -> String {
+    let percent = snapshot.batteryPercent.map { "\($0)%" } ?? "n/a"
+    return "\(snapshot.onBattery ? "battery" : "AC power") \(percent)"
+}
+
+private func secondsAgo(_ createdAt: Double) -> String {
+    let seconds = max(0, Int(Date().timeIntervalSince1970 - createdAt))
+    if seconds < 60 { return "\(seconds)s ago" }
+    if seconds < 3600 { return "\(seconds / 60)m ago" }
+    return "\(seconds / 3600)h ago"
+}
 
 // Parse first so even --help/--dry-run paths are cheap and side-effect free.
 let rawArguments = Array(CommandLine.arguments.dropFirst())
@@ -46,13 +66,27 @@ case let .notify(options):
         preset: preset,
         colorsCSV: options.colors,
         durationMs: options.durationMs,
-        detach: options.detach
+        detach: options.detach,
+        mode: options.mode ?? loaded.config.resolvedMode,
+        sourceAgent: options.source,
+        display: options.display ?? loaded.config.resolvedDisplay,
+        revisit: options.revisit ?? loaded.config.resolvedRevisitEnabled,
+        revisitIdleSeconds: options.revisitIdleSeconds ?? loaded.config.resolvedRevisitIdleSeconds
     ) else {
         fail("invalid --colors or --duration value")
     }
 
     if options.dryRun {
         print(Runner(config: loaded.config).describe(request))
+        exit(0)
+    }
+
+    if let reason = DelegationFilter.suppressionReason(
+        mode: request.mode,
+        preset: request.agent,
+        sourceAgent: request.sourceAgent
+    ) {
+        PulseLog.debug("notify: suppressed (\(reason))")
         exit(0)
     }
 
@@ -67,6 +101,7 @@ case let .showcase(options):
     let loaded = ConfigLoader.load(from: configURL)
     if let warning = loaded.warning { PulseLog.warn(warning) }
 
+    let display = options.display ?? loaded.config.resolvedDisplay
     let names = options.agent.map { [Preset.canonicalName($0)] } ?? Preset.showcaseNames
     for name in names {
         if CancelFlag.shared.isCancelled { break }
@@ -78,7 +113,8 @@ case let .showcase(options):
             .init(
                 colorHex: preset.colorHex,
                 colors: preset.colors,
-                durationMs: preset.durationMs
+                durationMs: preset.durationMs,
+                display: display
             )
         )
         if !CancelFlag.shared.isCancelled {
@@ -87,8 +123,175 @@ case let .showcase(options):
     }
     exit(0)
 
+case let .revisit(action):
+    let stateDir = StateDirectory.defaultURL()
+    let loaded = ConfigLoader.load(from: ConfigLoader.defaultConfigURL())
+    if let warning = loaded.warning { PulseLog.warn(warning) }
+    let maxWait = loaded.config.resolvedRevisitMaxWaitSeconds
+    let idle = loaded.config.resolvedRevisitIdleSeconds
+    let queue = PendingQueue(directory: stateDir)
+
+    switch action {
+    case .status:
+        let pending = queue.all(maxWaitSeconds: maxWait)
+        print("agent-lume revisit")
+        print("")
+        print("  state      \(stateDir.path)")
+        print("  waiter     \(RevisitWaiter.isWatcherRunning(stateDir: stateDir) ? "running" : "stopped")")
+        print("  idle       \(idle)s")
+        print("  max wait   \(maxWait)s")
+        if pending.isEmpty {
+            print("  queue      empty")
+        } else {
+            print("  queue      \(pending.count) pending")
+            for item in pending {
+                let agent = item.agent.padding(toLength: 12, withPad: " ", startingAt: 0)
+                print("    \(agent)\(item.colorHex)  \(item.display.rawValue)  \(secondsAgo(item.createdAt))")
+            }
+        }
+        exit(0)
+
+    case .replay:
+        guard let item = queue.takeTopAndClear(maxWaitSeconds: maxWait) else {
+            print("agent-lume: nothing queued")
+            exit(0)
+        }
+        _ = ScreenEdgeGlowActuator().flash(
+            .init(
+                colorHex: item.colorHex,
+                colors: item.colors,
+                durationMs: item.durationMs,
+                display: item.display
+            )
+        )
+        exit(0)
+
+    case .clear:
+        let count = queue.all(maxWaitSeconds: maxWait).count
+        queue.clear()
+        print("agent-lume: cleared \(count) pending glow\(count == 1 ? "" : "s")")
+        exit(0)
+
+    case let .watch(idleOverride, maxWaitOverride):
+        exit(RevisitWaiter.watchAndReplay(
+            stateDir: stateDir,
+            maxWaitSeconds: maxWaitOverride ?? maxWait,
+            idleThresholdSeconds: idleOverride ?? idle
+        ))
+    }
+
+case let .awake(options):
+    let stateDir = StateDirectory.defaultURL()
+    let loaded = ConfigLoader.load(from: ConfigLoader.defaultConfigURL())
+    if let warning = loaded.warning { PulseLog.warn(warning) }
+    let store = AwakeLeaseStore(directory: stateDir)
+    let controller = AwakeController()
+    let ttl = options.ttlSeconds ?? loaded.config.resolvedAwakeTTLSeconds
+    let floor = options.minBatteryPercent ?? loaded.config.resolvedAwakeMinBatteryPercent
+    let session = options.session ?? defaultSessionID()
+
+    switch options.action {
+    case .start:
+        do {
+            let lease = try store.upsert(session: session, ttlSeconds: ttl, minBatteryPercent: floor)
+            if !controller.isHolding(stateDir: stateDir) {
+                _ = Detacher.spawn(arguments: ["awake", "hold"])
+                // The holder is a fresh process (fork + exec), so give it a moment and
+                // report a spawn that never came up instead of printing a false success.
+                let deadline = Date().addingTimeInterval(2.0)
+                while !controller.isHolding(stateDir: stateDir), Date() < deadline {
+                    usleep(50_000)
+                }
+            }
+            let lifetime = max(0, Int(lease.expiresAt - lease.createdAt))
+            print("agent-lume awake: holding '\(lease.session)' for \(lifetime)s (floor \(lease.minBatteryPercent)%)")
+            print("  leases     \(store.activeLeases().count)")
+            guard controller.isHolding(stateDir: stateDir) else {
+                FileHandle.standardError.write(Data(
+                    "agent-lume: warning — the keep-awake holder did not start; the lease is recorded, re-run `agent-lume awake start`\n".utf8
+                ))
+                exit(1)
+            }
+            exit(0)
+        } catch {
+            fail("could not record awake lease: \(error.localizedDescription)", code: 1)
+        }
+
+    case .stop:
+        do {
+            let remaining = try store.remove(session: session)
+            if remaining == 0 { controller.stopHolderIfNeeded(stateDir: stateDir) }
+            print("agent-lume awake: released '\(session)' (\(remaining) lease\(remaining == 1 ? "" : "s") left)")
+            exit(0)
+        } catch {
+            // Never pretend the hold ended: a failed write leaves the lease in place, so
+            // the holder must keep running.
+            fail("could not release awake lease: \(error.localizedDescription)", code: 1)
+        }
+
+    case .status:
+        let leases = store.activeLeases()
+        print("agent-lume awake")
+        print("")
+        print("  state      \(stateDir.path)")
+        print("  holder     \(controller.isHolding(stateDir: stateDir) ? "running" : "stopped")")
+        print("  power      \(batteryLine(LivePowerProvider().snapshot()))")
+        if leases.isEmpty {
+            print("  leases     none")
+        } else {
+            print("  leases     \(leases.count) (floor \(store.effectiveMinBattery())%)")
+            let now = Date().timeIntervalSince1970
+            for lease in leases {
+                let name = lease.session.padding(toLength: 16, withPad: " ", startingAt: 0)
+                print("    \(name)\(max(0, Int(lease.expiresAt - now)))s left, floor \(lease.minBatteryPercent)%")
+            }
+        }
+        exit(0)
+
+    case .clear:
+        store.clear()
+        controller.stopHolderIfNeeded(stateDir: stateDir)
+        print("agent-lume awake: cleared all leases")
+        exit(0)
+
+    case .hold:
+        exit(controller.hold(stateDir: stateDir))
+
+    case .run:
+        // No implicit TTL: the hold ends when the command exits unless --ttl caps it.
+        exit(controller.runCommand(options.command, ttlSeconds: options.ttlSeconds ?? 0, minBatteryPercent: floor))
+    }
+
+case let .mode(newMode):
+    let configURL = ConfigLoader.defaultConfigURL()
+    if let newMode {
+        do {
+            try ConfigLoader.setMode(newMode, at: configURL)
+            let blurb = newMode == .calm
+                ? "only the top-level agent glows when the full job finishes (approvals always glow)"
+                : "every agent and delegated subagent glows as it finishes"
+            print("agent-lume mode: \(newMode.rawValue) — \(blurb)")
+            exit(0)
+        } catch {
+            fail("could not update \(configURL.path): \(error.localizedDescription)", code: 1)
+        }
+    } else {
+        let loaded = ConfigLoader.load(from: configURL)
+        if let warning = loaded.warning { PulseLog.warn(warning) }
+        let current = loaded.config.resolvedMode
+        let blurb = current == .calm
+            ? "only the top-level agent glows when the full job finishes (approvals always glow)"
+            : "every agent and delegated subagent glows as it finishes"
+        print("agent-lume mode: \(current.rawValue) — \(blurb)")
+        exit(0)
+    }
+
 case let .setup(options):
     let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    let configURL = ConfigLoader.defaultConfigURL()
+    let loadedConfig = ConfigLoader.load(from: configURL)
+    let defaultMode = loadedConfig.config.resolvedMode
+    var chosenMode: NotificationMode? = options.mode
     let binary = SetupManager.resolveBinaryPath(
         override: options.binary,
         homeDir: home,
@@ -125,6 +328,9 @@ case let .setup(options):
     }
     print("")
     print("  binary    \(binary)")
+    if !options.remove {
+        print("  mode      \((chosenMode ?? defaultMode).rawValue)")
+    }
     if let config = targets.first?.configPath {
         print("  config    ~/\(config)\(targets.count > 1 ? " (+\(targets.count - 1) more)" : "")")
     }
@@ -138,6 +344,21 @@ case let .setup(options):
             FileHandle.standardError.write(Data("agent-lume: non-interactive shell — re-run with --yes to apply\n".utf8))
             exit(1)
         }
+        if !options.remove && chosenMode == nil {
+            print("")
+            print("  Notification mode:")
+            print("    [1] calm\(defaultMode == .calm ? " (default)" : "")   — only the main agent glows when the full job finishes")
+            print("    [2] lively\(defaultMode == .lively ? " (default)" : "") — every delegated agent & subagent glows as it finishes")
+            print("")
+            print("  Choose mode [1/2] (Enter for \(defaultMode.rawValue)): ", terminator: "")
+            fflush(stdout)
+            guard let picked = SetupPrompt.chooseMode(readLine(), fallback: defaultMode) else {
+                print("")
+                print("  nothing changed")
+                exit(0)
+            }
+            chosenMode = picked
+        }
         print("")
         print(options.remove ? "  Remove these hooks? [Y/n] " : "  Configure these hooks? [Y/n] ", terminator: "")
         fflush(stdout)
@@ -145,6 +366,17 @@ case let .setup(options):
             print("")
             print("  nothing changed")
             exit(0)
+        }
+    }
+
+    if !options.remove && !options.dryRun {
+        let finalMode = chosenMode ?? defaultMode
+        if chosenMode != nil || !FileManager.default.fileExists(atPath: configURL.path) {
+            do {
+                try ConfigLoader.setMode(finalMode, at: configURL)
+            } catch {
+                PulseLog.warn("setup: could not save mode to \(configURL.path) (\(error.localizedDescription))")
+            }
         }
     }
 
@@ -167,7 +399,8 @@ case let .setup(options):
         if options.dryRun {
             print("  dry run — would wire up \(names)")
         } else {
-            print("  done — \(names) \(configured.count == 1 ? "is" : "are") wired up")
+            let finalMode = chosenMode ?? defaultMode
+            print("  done — \(names) \(configured.count == 1 ? "is" : "are") wired up (mode: \(finalMode.rawValue); change anytime with `agent-lume mode`)")
         }
     }
 
@@ -175,26 +408,45 @@ case let .setup(options):
        let first = configured.first,
        !NSScreen.screens.isEmpty,
        !Detacher.isAlreadyDetached() {
-        _ = Detacher.respawn(arguments: ["notify", "--agent", first.rawValue, "--detach"])
+        _ = Detacher.respawn(arguments: ["notify", "--agent", first.rawValue, "--mode", "lively", "--detach"])
     }
     exit(0)
 
 case let .hook(kind, dryRun):
     let payload = StdInReader.readAll(timeoutMs: 500)
     let decision: NotificationDecision
+    let sourceName: String
     switch kind {
-    case .agy: decision = HookDecision.antigravity(payload: payload)
-    case .hermes: decision = HookDecision.hermes(payload: payload)
+    case .agy:
+        decision = HookDecision.antigravity(payload: payload)
+        sourceName = "antigravity"
+    case .hermes:
+        decision = HookDecision.hermes(payload: payload)
+        sourceName = "hermes"
+    }
+
+    let loaded = ConfigLoader.load(from: ConfigLoader.defaultConfigURL())
+    let mode = loaded.config.resolvedMode
+    let suppressed = decision.presetName.flatMap { preset in
+        DelegationFilter.suppressionReason(
+            mode: mode,
+            preset: preset,
+            sourceAgent: sourceName,
+            payload: payload
+        )
     }
 
     if dryRun {
         // Hooks must always answer `{}` on stdout and exit 0, even in dry-run.
-        FileHandle.standardError.write(Data(("agent-lume: dry-run \(kind.rawValue): \(decision.reason)\n").utf8))
+        let note = suppressed.map { "suppressed (\($0))" } ?? decision.reason
+        FileHandle.standardError.write(Data(("agent-lume: dry-run \(kind.rawValue): \(note)\n").utf8))
         print("{}")
         exit(0)
     }
 
-    if let forwarded = HookDecision.notifyArguments(for: decision, detach: true) {
+    if let suppressed {
+        FileHandle.standardError.write(Data(("agent-lume: no-op (\(suppressed))\n").utf8))
+    } else if let forwarded = HookDecision.notifyArguments(for: decision, source: sourceName, detach: true) {
         // Fire-and-forget: print {} immediately and let the detached child do the work.
         if Detacher.respawn(arguments: forwarded) == false {
             PulseLog.warn("hook: could not detach notifier; notification skipped")

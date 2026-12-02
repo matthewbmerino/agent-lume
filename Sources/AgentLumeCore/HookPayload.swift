@@ -115,10 +115,112 @@ public enum HookDecision {
     }
 
     /// Arguments used to spawn the notifier for a decision (nil => do nothing).
-    public static func notifyArguments(for decision: NotificationDecision, detach: Bool = true) -> [String]? {
+    public static func notifyArguments(
+        for decision: NotificationDecision,
+        source: String? = nil,
+        detach: Bool = true
+    ) -> [String]? {
         guard let preset = decision.presetName else { return nil }
         var args = ["notify", "--agent", preset]
+        if let source, !source.isEmpty {
+            args.append(contentsOf: ["--source", source])
+        }
         if detach { args.append("--detach") }
         return args
+    }
+}
+
+// MARK: - Delegation filtering (calm vs lively mode)
+
+public enum DelegationFilter {
+    /// Detects an outer orchestrating agent from inherited environment variables.
+    public static func outerOrchestrator(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String? {
+        if hasValue(environment["ANTIGRAVITY_AGENT"]) || hasValue(environment["ANTIGRAVITY_CONVERSATION_ID"]) {
+            return "antigravity"
+        }
+        if hasValue(environment["CLAUDECODE"]) || hasValue(environment["CLAUDE_CODE_ENTRYPOINT"]) {
+            return "claude"
+        }
+        if hasValue(environment["CODEX_THREAD_ID"]) || hasValue(environment["CODEX_SANDBOX"]) {
+            return "codex"
+        }
+        if hasValue(environment["CURSOR_AGENT"]) {
+            return "grok"
+        }
+        return nil
+    }
+
+    /// True when the current process or hook payload belongs to a nested subagent.
+    public static func isNestedSubagent(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        payload: Data? = nil
+    ) -> Bool {
+        if hasValue(environment["HERMES_PARENT_SESSION_ID"]) || hasValue(environment["HERMES_DELEGATED"]) {
+            return true
+        }
+        if let metaText = environment["ANTIGRAVITY_SOURCE_METADATA"],
+           let metaData = metaText.data(using: .utf8),
+           let meta = try? JSONSerialization.jsonObject(with: metaData) as? [String: Any],
+           let conversationId = meta["conversationId"] as? String,
+           let rootId = meta["rootConversationId"] as? String,
+           !conversationId.isEmpty, !rootId.isEmpty, conversationId != rootId {
+            return true
+        }
+        if let payload,
+           !payload.isEmpty,
+           let dict = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] {
+            if let event = (dict["hook_event_name"] as? String) ?? (dict["event"] as? String),
+               event.lowercased().contains("subagent") {
+                return true
+            }
+            if let isSubagent = dict["isSubagent"] as? Bool, isSubagent {
+                return true
+            }
+            if let parent = dict["parentConversationId"] as? String, !parent.isEmpty {
+                return true
+            }
+            if let conversationId = dict["conversationId"] as? String,
+               let rootId = dict["rootConversationId"] as? String,
+               !conversationId.isEmpty, !rootId.isEmpty, conversationId != rootId {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Returns a short reason when `calm` mode should suppress this notification,
+    /// or nil when the glow should fire normally.
+    public static func suppressionReason(
+        mode: NotificationMode,
+        preset: String,
+        sourceAgent: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        payload: Data? = nil
+    ) -> String? {
+        guard mode == .calm else { return nil }
+
+        let canonicalPreset = Preset.canonicalName(preset)
+        // Approvals always break through so a human-in-the-loop prompt never stalls silently.
+        if canonicalPreset == "approval" { return nil }
+
+        if isNestedSubagent(environment: environment, payload: payload) {
+            return "calm:nested-subagent"
+        }
+
+        if let outer = outerOrchestrator(environment: environment) {
+            let speaker = Preset.canonicalName(sourceAgent ?? canonicalPreset)
+            if speaker != outer && speaker != "custom" {
+                return "calm:delegated-by-\(outer)"
+            }
+        }
+        return nil
+    }
+
+    private static func hasValue(_ raw: String?) -> Bool {
+        guard let raw else { return false }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed != "0" && trimmed.lowercased() != "false"
     }
 }

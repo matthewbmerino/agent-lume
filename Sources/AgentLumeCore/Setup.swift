@@ -1111,6 +1111,19 @@ public enum SetupPrompt {
         guard let line else { return false }
         return !line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("n")
     }
+
+    /// `[1/2]` mode selector. Enter accepts `fallback`; EOF (nil) returns nil so
+    /// a closed stdin never silently applies changes.
+    public static func chooseMode(_ line: String?, fallback: NotificationMode = .calm) -> NotificationMode? {
+        guard let line else { return nil }
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if trimmed.isEmpty { return fallback }
+        switch trimmed {
+        case "1", "c", "calm", "quiet": return .calm
+        case "2", "l", "lively", "all": return .lively
+        default: return nil
+        }
+    }
 }
 
 public enum SetupFormat {

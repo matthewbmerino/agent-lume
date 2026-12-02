@@ -22,6 +22,7 @@ FRAMEWORKS=(
   -framework CoreImage
   -framework QuartzCore
   -framework Metal
+  -framework IOKit
 )
 
 mkdir -p "$WORK"

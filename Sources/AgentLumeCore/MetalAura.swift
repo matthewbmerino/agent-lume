@@ -178,7 +178,7 @@ enum MetalBorderAura {
         let duration = max(1.0, Double(options.durationMs) / 1000.0)
         var surfaces: [(window: NSWindow, layer: CAMetalLayer)] = []
 
-        for screen in NSScreen.screens {
+        for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
             let frame = screen.frame
             guard frame.width > 1, frame.height > 1 else { continue }
             let scale = max(1.0, screen.backingScaleFactor)

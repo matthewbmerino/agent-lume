@@ -1,6 +1,6 @@
 # agent-lume
 
-A glow around the edge of your screen when an AI coding agent finishes, needs approval, or fails.
+A glow around the edge of your screen when an AI agent finishes, needs approval, or fails.
 
 Native Swift. No dependencies, no network, no telemetry.
 
@@ -37,7 +37,19 @@ agent-lume setup           # auto-detects Claude Code, Antigravity, Codex & Herm
 agent-lume setup --remove  # cleanly remove hooks anytime
 ```
 
-`setup` merges into each agent's own config, leaves existing hooks alone, and backs the file up to `.bak-agent-lume` before touching it. Add `--dry-run` to see the plan without writing, or name agents explicitly: `agent-lume setup claude codex`.
+`setup` merges into each agent's own config, leaves existing hooks alone, backs each file up to `.bak-agent-lume`, and lets you pick **`calm`** (default) or **`lively`** mode. Add `--dry-run` to preview without writing, `--mode lively --yes` for non-interactive setup, or name agents explicitly: `agent-lume setup claude codex`.
+
+## Calm vs. lively mode
+
+If one agent delegates to others (for example, Antigravity spawning Hermes workers), choose how active you want your screen to be:
+
+```bash
+agent-lume mode calm       # default: only the top-level agent glows when the full job finishes
+agent-lume mode lively     # every agent and delegated subagent glows as it finishes
+agent-lume mode            # show the active mode
+```
+
+Approvals (`approval` yellow) always break through in both modes so a prompt never stalls silently.
 
 Prefer to wire the hooks yourself? Each file in [`hooks/`](hooks) is safe to merge by hand:
 
@@ -56,10 +68,49 @@ Each hook calls `--detach`, prints `{}` to stdout and exits 0, so it never holds
 ```bash
 agent-lume notify --agent claude
 agent-lume notify --agent error
+agent-lume notify --agent claude --display cursor
 agent-lume showcase
 ```
 
 `notify` draws once and exits. Add `--detach` to return immediately, or `--dry-run` to print the resolved plan without drawing.
+
+`--display all|cursor|main` picks the screen: everything (default), the display under the pointer, or the main display.
+
+## Away and sleep
+
+If you are locked, asleep or idle when a run finishes, agent-lume holds the glow
+instead of flashing an empty room, then replays it when you come back.
+
+```bash
+agent-lume revisit status   # queued glows, waiter state
+agent-lume revisit replay   # paint it now
+agent-lume revisit clear    # drop the queue
+agent-lume notify --agent claude --no-revisit          # always glow immediately
+agent-lume notify --agent claude --revisit-idle 60     # away after 60s idle (0 = only when locked)
+```
+
+One waiter replays the highest-priority glow (approval, then error, then completions)
+and drops the backlog. Glows older than 8 hours expire.
+
+## Stay awake
+
+Keep the Mac awake while a long agent run finishes, with a battery floor.
+
+```bash
+agent-lume awake -- ./run-long-task.sh        # hold only while the command runs
+agent-lume awake start --ttl 1800             # hold for 30 minutes
+agent-lume awake start --session ci --ttl 7200 --min-battery 30
+agent-lume awake status
+agent-lume awake stop --session ci
+```
+
+The assertion is `PreventUserIdleSystemSleep`, refcounted per session and released
+as soon as the TTL expires, the battery drops below the floor, or the last lease is
+removed. `awake -- <command>` holds until the command exits; pass `--ttl` to cap it.
+Commands are never killed when the floor trips — only the sleep assertion is.
+Desktop Macs and AC power ignore the floor, `--min-battery 0` opts a session out of
+the floor entirely, and leases are keyed by `--session` (default `default`), so
+concurrent agents should pass their own id.
 
 ## Presets
 
@@ -85,11 +136,27 @@ agent-lume notify --agent custom --colors '#FF9F0A,#FFD60A' --duration 2600
 
 A borderless, click-through window on each display holds a full-screen `CAMetalLayer`. A fragment shader finds the rounded screen edge, samples the palette around the perimeter and paints a moving ribbon with a rim light. It runs at the display's refresh rate, up to 120 Hz on ProMotion. If Metal is unavailable, the same palette is drawn with CoreAnimation instead. The window never takes focus and closes itself.
 
+## Configuration
+
+`agent-lume config init` writes `~/.config/agent-lume/config.json`. Every block is optional; missing keys fall back to the defaults below.
+
+```json
+{
+  "mode": "calm",
+  "display": "all",
+  "revisit": { "enabled": true, "idleSeconds": 180, "maxWaitSeconds": 28800 },
+  "awake": { "ttlSeconds": 3600, "minBatteryPercent": 20 },
+  "presets": { "claude": { "color": "#D97757", "durationMs": 2200 } }
+}
+```
+
+Configs written by v1.1.0 keep working untouched.
+
 ## Development
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 40 cases, 513 assertions
+./scripts/test.sh              # 59 cases, 792 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 

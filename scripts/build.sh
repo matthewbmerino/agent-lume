@@ -27,6 +27,8 @@ CORE_SOURCES=(
   "$ROOT/Sources/AgentLumeCore/MetalAura.swift"
   "$ROOT/Sources/AgentLumeCore/HookPayload.swift"
   "$ROOT/Sources/AgentLumeCore/Setup.swift"
+  "$ROOT/Sources/AgentLumeCore/Presence.swift"
+  "$ROOT/Sources/AgentLumeCore/Awake.swift"
   "$ROOT/Sources/AgentLumeCore/Runner.swift"
 )
 APP_SOURCES=("$ROOT/Sources/agent-lume/main.swift")
@@ -37,6 +39,7 @@ FRAMEWORKS=(
   -framework CoreImage
   -framework QuartzCore
   -framework Metal
+  -framework IOKit
 )
 
 SWIFT_FLAGS=(-O -swift-version 5)

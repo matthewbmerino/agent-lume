@@ -275,13 +275,146 @@ public struct PresetOverride: Codable, Equatable {
     }
 }
 
+// MARK: - Notification mode
+
+/// Controls whether delegated child agents / subagents also glow.
+public enum NotificationMode: String, Codable, Equatable, CaseIterable {
+    /// Only the top-level agent you prompted glows when the full job finishes.
+    /// Approvals still break through so nothing stalls silently.
+    case calm
+    /// Every agent glows as it finishes, including delegated child agents.
+    case lively
+
+    public static let defaultMode: NotificationMode = .calm
+
+    public static func resolve(_ raw: String) -> NotificationMode? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "calm", "quiet", "top-level", "toplevel": return .calm
+        case "lively", "all", "verbose": return .lively
+        default: return nil
+        }
+    }
+}
+
+// MARK: - Revisit & awake config
+
+/// Sleep / away revisit settings: defer the glow until the human is back.
+public struct RevisitConfig: Codable, Equatable {
+    public static let defaultIdleSeconds = 180
+    public static let defaultMaxWaitSeconds = 28800 // 8 hours
+
+    public var enabled: Bool?
+    public var idleSeconds: Int?
+    public var maxWaitSeconds: Int?
+
+    public init(enabled: Bool? = nil, idleSeconds: Int? = nil, maxWaitSeconds: Int? = nil) {
+        self.enabled = enabled
+        self.idleSeconds = idleSeconds
+        self.maxWaitSeconds = maxWaitSeconds
+    }
+
+    /// Field-by-field merge, user wins where it speaks.
+    public static func merge(base: RevisitConfig?, user: RevisitConfig?) -> RevisitConfig? {
+        guard let user else { return base }
+        guard var merged = base else { return user }
+        if let enabled = user.enabled { merged.enabled = enabled }
+        if let idleSeconds = user.idleSeconds { merged.idleSeconds = idleSeconds }
+        if let maxWaitSeconds = user.maxWaitSeconds { merged.maxWaitSeconds = maxWaitSeconds }
+        return merged
+    }
+}
+
+/// Keep-awake settings for `agent-lume awake`.
+public struct AwakeConfig: Codable, Equatable {
+    public static let defaultTTLSeconds = 3600 // 1 hour
+    public static let defaultMinBatteryPercent = 20
+
+    public var ttlSeconds: Int?
+    public var minBatteryPercent: Int?
+
+    public init(ttlSeconds: Int? = nil, minBatteryPercent: Int? = nil) {
+        self.ttlSeconds = ttlSeconds
+        self.minBatteryPercent = minBatteryPercent
+    }
+
+    public static func merge(base: AwakeConfig?, user: AwakeConfig?) -> AwakeConfig? {
+        guard let user else { return base }
+        guard var merged = base else { return user }
+        if let ttlSeconds = user.ttlSeconds { merged.ttlSeconds = ttlSeconds }
+        if let minBatteryPercent = user.minBatteryPercent { merged.minBatteryPercent = minBatteryPercent }
+        return merged
+    }
+}
+
 public struct PulseConfig: Codable, Equatable {
     public var version: Int
     public var presets: [String: PresetOverride]
+    public var mode: NotificationMode?
+    public var display: DisplayTarget?
+    public var revisit: RevisitConfig?
+    public var awake: AwakeConfig?
 
-    public init(version: Int = 1, presets: [String: PresetOverride] = [:]) {
+    public init(
+        version: Int = 1,
+        presets: [String: PresetOverride] = [:],
+        mode: NotificationMode? = nil,
+        display: DisplayTarget? = nil,
+        revisit: RevisitConfig? = nil,
+        awake: AwakeConfig? = nil
+    ) {
         self.version = version
         self.presets = presets
+        self.mode = mode
+        self.display = display
+        self.revisit = revisit
+        self.awake = awake
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case presets
+        case mode
+        case display
+        case revisit
+        case awake
+    }
+
+    /// A typo in one of the v1.2 keys must not silently discard the user's whole preset
+    /// table (hook children send the warning to /dev/null), so the new keys decode
+    /// leniently: an invalid value drops just that key and the default takes over.
+    /// `presets` stays strict so genuine corruption is still reported.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        presets = try container.decodeIfPresent([String: PresetOverride].self, forKey: .presets) ?? [:]
+        mode = try? container.decodeIfPresent(NotificationMode.self, forKey: .mode)
+        display = try? container.decodeIfPresent(DisplayTarget.self, forKey: .display)
+        revisit = try? container.decodeIfPresent(RevisitConfig.self, forKey: .revisit)
+        awake = try? container.decodeIfPresent(AwakeConfig.self, forKey: .awake)
+    }
+
+    // MARK: Resolved values (v1.1.0 configs lack the new keys entirely)
+
+    public var resolvedMode: NotificationMode { mode ?? NotificationMode.defaultMode }
+
+    public var resolvedDisplay: DisplayTarget { display ?? .all }
+
+    public var resolvedRevisitEnabled: Bool { revisit?.enabled ?? true }
+
+    public var resolvedRevisitIdleSeconds: Int {
+        max(revisit?.idleSeconds ?? RevisitConfig.defaultIdleSeconds, 0)
+    }
+
+    public var resolvedRevisitMaxWaitSeconds: Int {
+        max(revisit?.maxWaitSeconds ?? RevisitConfig.defaultMaxWaitSeconds, 1)
+    }
+
+    public var resolvedAwakeTTLSeconds: Int {
+        max(awake?.ttlSeconds ?? AwakeConfig.defaultTTLSeconds, 1)
+    }
+
+    public var resolvedAwakeMinBatteryPercent: Int {
+        min(max(awake?.minBatteryPercent ?? AwakeConfig.defaultMinBatteryPercent, 0), 100)
     }
 
     public static var defaultConfig: PulseConfig {
@@ -294,7 +427,21 @@ public struct PulseConfig: Codable, Equatable {
                 durationMs: preset.durationMs
             )
         }
-        return PulseConfig(version: 1, presets: presets)
+        return PulseConfig(
+            version: 1,
+            presets: presets,
+            mode: NotificationMode.defaultMode,
+            display: .all,
+            revisit: RevisitConfig(
+                enabled: true,
+                idleSeconds: RevisitConfig.defaultIdleSeconds,
+                maxWaitSeconds: RevisitConfig.defaultMaxWaitSeconds
+            ),
+            awake: AwakeConfig(
+                ttlSeconds: AwakeConfig.defaultTTLSeconds,
+                minBatteryPercent: AwakeConfig.defaultMinBatteryPercent
+            )
+        )
     }
 
     /// Resolves a preset name against builtins + config overrides. Aliases
@@ -334,6 +481,10 @@ public struct PulseConfig: Codable, Equatable {
                 merged.presets[key] = override
             }
         }
+        if let mode = user.mode { merged.mode = mode }
+        if let display = user.display { merged.display = display }
+        merged.revisit = RevisitConfig.merge(base: base.revisit, user: user.revisit)
+        merged.awake = AwakeConfig.merge(base: base.awake, user: user.awake)
         return merged
     }
 
@@ -414,6 +565,34 @@ public enum ConfigLoader {
         try defaultConfigJSON().write(to: url, atomically: true, encoding: .utf8)
         return true
     }
+
+    /// Updates just the `"mode"` key in `config.json`, preserving all other settings.
+    /// Creates a minimal `{"mode": "..."}` file if none exists yet.
+    public static func setMode(_ mode: NotificationMode, at url: URL) throws {
+        var root: [String: Any] = [:]
+        if FileManager.default.fileExists(atPath: url.path) {
+            let data = try Data(contentsOf: url)
+            if !data.isEmpty {
+                guard let parsed = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    throw NSError(
+                        domain: "agent-lume.config",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "existing config is not a JSON object"]
+                    )
+                }
+                root = parsed
+            }
+        }
+        root["mode"] = mode.rawValue
+        let data = try JSONSerialization.data(
+            withJSONObject: root,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        var text = String(data: data, encoding: .utf8) ?? "{}"
+        if !text.hasSuffix("\n") { text += "\n" }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+    }
 }
 
 // MARK: - Request
@@ -424,13 +603,31 @@ public struct PulseRequest: Equatable {
     public var colors: [String]
     public var durationMs: Int
     public var detach: Bool
+    public var mode: NotificationMode
+    public var sourceAgent: String?
+    public var display: DisplayTarget
+    public var revisit: Bool
+    public var revisitIdleSeconds: Int
 
-    public init(preset: Preset, detach: Bool) {
+    public init(
+        preset: Preset,
+        detach: Bool,
+        mode: NotificationMode = NotificationMode.defaultMode,
+        sourceAgent: String? = nil,
+        display: DisplayTarget = .all,
+        revisit: Bool = true,
+        revisitIdleSeconds: Int = RevisitConfig.defaultIdleSeconds
+    ) {
         self.agent = preset.name
         self.colorHex = preset.colorHex
         self.colors = preset.colors.isEmpty ? [preset.colorHex] : preset.colors
         self.durationMs = preset.durationMs
         self.detach = detach
+        self.mode = mode
+        self.sourceAgent = sourceAgent.map { Preset.canonicalName($0) }
+        self.display = display
+        self.revisit = revisit
+        self.revisitIdleSeconds = max(revisitIdleSeconds, 0)
     }
 
     /// Builds the final request from a preset + CLI overrides.
@@ -438,7 +635,12 @@ public struct PulseRequest: Equatable {
         preset: Preset,
         colorsCSV: String?,
         durationMs: Int?,
-        detach: Bool
+        detach: Bool,
+        mode: NotificationMode = NotificationMode.defaultMode,
+        sourceAgent: String? = nil,
+        display: DisplayTarget = .all,
+        revisit: Bool = true,
+        revisitIdleSeconds: Int = RevisitConfig.defaultIdleSeconds
     ) -> PulseRequest? {
         var finalPreset = preset
         if let colorsCSV {
@@ -450,6 +652,14 @@ public struct PulseRequest: Equatable {
             guard durationMs > 0 else { return nil }
             finalPreset.durationMs = Preset.clampDuration(durationMs)
         }
-        return PulseRequest(preset: finalPreset, detach: detach)
+        return PulseRequest(
+            preset: finalPreset,
+            detach: detach,
+            mode: mode,
+            sourceAgent: sourceAgent,
+            display: display,
+            revisit: revisit,
+            revisitIdleSeconds: revisitIdleSeconds
+        )
     }
 }

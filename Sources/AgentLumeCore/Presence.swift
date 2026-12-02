@@ -1,0 +1,504 @@
+import Foundation
+import AppKit
+import CoreGraphics
+import Darwin
+
+// MARK: - Display targeting
+
+/// Which display(s) an aura paints on.
+public enum DisplayTarget: String, Codable, Equatable, CaseIterable {
+    case all
+    case cursor
+    case main
+
+    /// Lenient parser for CLI / config values.
+    public static func resolve(_ raw: String) -> DisplayTarget? {
+        DisplayTarget(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// Pure index selection over display frames (AppKit screen order preserved).
+    public static func selectIndices(
+        frames: [CGRect],
+        target: DisplayTarget,
+        mouseLocation: CGPoint?,
+        mainIndex: Int?
+    ) -> [Int] {
+        switch target {
+        case .all:
+            return Array(frames.indices)
+        case .cursor:
+            if let mouseLocation, let hit = frames.firstIndex(where: { $0.contains(mouseLocation) }) {
+                return [hit]
+            }
+            return primaryIndex(frames: frames, mainIndex: mainIndex)
+        case .main:
+            return primaryIndex(frames: frames, mainIndex: mainIndex)
+        }
+    }
+
+    /// The screen the user is looking at, or index 0 when nothing else is known.
+    private static func primaryIndex(frames: [CGRect], mainIndex: Int?) -> [Int] {
+        if let mainIndex, frames.indices.contains(mainIndex) { return [mainIndex] }
+        return frames.isEmpty ? [] : [0]
+    }
+
+    /// AppKit-backed convenience built directly on `selectIndices`.
+    public static func selectScreens(
+        from screens: [NSScreen],
+        target: DisplayTarget,
+        mouseLocation: CGPoint = NSEvent.mouseLocation,
+        mainScreen: NSScreen? = NSScreen.main
+    ) -> [NSScreen] {
+        let frames = screens.map { $0.frame }
+        let mainIndex = mainScreen.flatMap { main in screens.firstIndex { $0 === main } }
+        return selectIndices(
+            frames: frames,
+            target: target,
+            mouseLocation: mouseLocation,
+            mainIndex: mainIndex
+        ).compactMap { screens.indices.contains($0) ? screens[$0] : nil }
+    }
+}
+
+// MARK: - Presence
+
+/// A point-in-time reading of "is the human actually at the machine?".
+public struct PresenceSnapshot: Equatable {
+    public var isScreenLocked: Bool
+    public var isDisplayAsleep: Bool
+    public var isOnConsole: Bool
+    public var idleSeconds: Double
+
+    public init(isScreenLocked: Bool, isDisplayAsleep: Bool, isOnConsole: Bool, idleSeconds: Double) {
+        self.isScreenLocked = isScreenLocked
+        self.isDisplayAsleep = isDisplayAsleep
+        self.isOnConsole = isOnConsole
+        self.idleSeconds = idleSeconds
+    }
+
+    /// Locked, asleep, off-console, or idle past the threshold.
+    public func isAway(idleThresholdSeconds: Int) -> Bool {
+        if isScreenLocked || isDisplayAsleep || !isOnConsole { return true }
+        return idleThresholdSeconds > 0 && idleSeconds >= Double(idleThresholdSeconds)
+    }
+}
+
+public protocol PresenceProvider {
+    func snapshot() -> PresenceSnapshot
+}
+
+/// Reads the live session dictionary, display sleep state and HID idle clock.
+public struct LivePresenceProvider: PresenceProvider {
+    public init() {}
+
+    public func snapshot() -> PresenceSnapshot {
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        return PresenceSnapshot(
+            isScreenLocked: presenceBool(session?["CGSSessionScreenIsLocked"], default: false),
+            isDisplayAsleep: CGDisplayIsAsleep(CGMainDisplayID()) != 0,
+            isOnConsole: presenceBool(session?[kCGSessionOnConsoleKey as String], default: true),
+            // ~0 is the "any event" sentinel: idle time since the last HID input.
+            idleSeconds: CGEventSource.secondsSinceLastEventType(
+                .combinedSessionState,
+                eventType: CGEventType(rawValue: ~0)!
+            )
+        )
+    }
+}
+
+/// The session dictionary stores 0/1 as numbers, not real booleans.
+private func presenceBool(_ value: Any?, default fallback: Bool) -> Bool {
+    if let value = value as? Bool { return value }
+    if let value = value as? Int { return value != 0 }
+    if let value = value as? NSNumber { return value.boolValue }
+    return fallback
+}
+
+// MARK: - State directory
+
+public enum StateDirectory {
+    /// `AGENT_LUME_STATE_DIR` when set (tests, custom installs), else ~/.cache/agent-lume.
+    public static func defaultURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let override = environment["AGENT_LUME_STATE_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
+        }
+        let home = environment["HOME"] ?? NSHomeDirectory()
+        return URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".cache/agent-lume", isDirectory: true)
+    }
+}
+
+// MARK: - Pending missed-glow queue
+
+/// A glow that arrived while the user was away, waiting to be replayed on return.
+public struct PendingAura: Codable, Equatable {
+    public var agent: String
+    public var colorHex: String
+    public var colors: [String]
+    public var durationMs: Int
+    public var display: DisplayTarget
+    public var priority: Int
+    public var createdAt: Double
+
+    public init(
+        agent: String,
+        colorHex: String,
+        colors: [String],
+        durationMs: Int,
+        display: DisplayTarget = .all,
+        priority: Int? = nil,
+        createdAt: Double = Date().timeIntervalSince1970
+    ) {
+        self.agent = agent
+        self.colorHex = colorHex
+        self.colors = colors.isEmpty ? [colorHex] : colors
+        self.durationMs = durationMs
+        self.display = display
+        self.priority = priority ?? PendingAura.priority(for: agent)
+        self.createdAt = createdAt
+    }
+
+    /// Approvals outrank errors, which outrank ordinary completions.
+    public static func priority(for agent: String) -> Int {
+        switch Preset.canonicalName(agent) {
+        case "approval": return 3
+        case "error": return 2
+        default: return 1
+        }
+    }
+}
+
+/// Small on-disk queue at `stateDir/pending.json`, capped and deduplicated by agent.
+public struct PendingQueue {
+    public static let maxEntries = 8
+    static let lockName = "pending.lock"
+
+    public let directory: URL
+
+    public var fileURL: URL { directory.appendingPathComponent("pending.json") }
+
+    public init(directory: URL) {
+        self.directory = directory
+    }
+
+    /// Live entries, highest priority first, newest first within a priority.
+    public func all(maxWaitSeconds: Int, now: Double = Date().timeIntervalSince1970) -> [PendingAura] {
+        let wait = Double(max(maxWaitSeconds, 0))
+        return PendingQueue.sorted(load().filter { now - $0.createdAt <= wait })
+    }
+
+    public func top(maxWaitSeconds: Int, now: Double = Date().timeIntervalSince1970) -> PendingAura? {
+        all(maxWaitSeconds: maxWaitSeconds, now: now).first
+    }
+
+    /// Pops the highest-priority entry and drops the rest of the backlog.
+    public func takeTopAndClear(maxWaitSeconds: Int, now: Double = Date().timeIntervalSince1970) -> PendingAura? {
+        let lock = lockQueue()
+        defer { lock?.close() }
+
+        guard let top = top(maxWaitSeconds: maxWaitSeconds, now: now) else {
+            clear()
+            return nil
+        }
+        clear()
+        return top
+    }
+
+    /// Adds (or refreshes) an entry, pruning expired items and keeping the queue capped.
+    /// The read-modify-write runs under a short blocking lock so two hooks firing at
+    /// the same instant cannot lose each other's glow.
+    public func record(
+        _ item: PendingAura,
+        maxWaitSeconds: Int,
+        now: Double = Date().timeIntervalSince1970
+    ) throws {
+        let lock = lockQueue()
+        defer { lock?.close() }
+
+        let wait = Double(max(maxWaitSeconds, 0))
+        let key = Preset.canonicalName(item.agent)
+        let live = load().filter { now - $0.createdAt <= wait }
+
+        var items = live.filter { Preset.canonicalName($0.agent) != key }
+        // Only one entry per canonical agent: the newer event wins.
+        let previous = live.first { Preset.canonicalName($0.agent) == key }
+        items.append(previous.map { $0.createdAt > item.createdAt ? $0 : item } ?? item)
+
+        items = PendingQueue.sorted(items)
+        if items.count > PendingQueue.maxEntries {
+            items = Array(items.prefix(PendingQueue.maxEntries))
+        }
+        try save(items)
+    }
+
+    public func clear() {
+        try? FileManager.default.removeItem(at: fileURL)
+    }
+
+    // MARK: Storage
+
+    /// Short blocking lock around the read-modify-write paths, so two hooks firing at
+    /// the same instant cannot lose or resurrect each other's glow.
+    private func lockQueue() -> FileLockHandle? {
+        let lock = FileLockHandle(url: directory.appendingPathComponent(PendingQueue.lockName))
+        lock?.lockBlocking()
+        return lock
+    }
+
+    private static func sorted(_ items: [PendingAura]) -> [PendingAura] {
+        items.sorted { lhs, rhs in
+            if lhs.priority != rhs.priority { return lhs.priority > rhs.priority }
+            if lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
+            return lhs.agent < rhs.agent
+        }
+    }
+
+    private func load() -> [PendingAura] {
+        guard let data = try? Data(contentsOf: fileURL), !data.isEmpty else { return [] }
+        return (try? JSONDecoder().decode([PendingAura].self, from: data)) ?? []
+    }
+
+    private func save(_ items: [PendingAura]) throws {
+        if items.isEmpty {
+            try? FileManager.default.removeItem(at: fileURL)
+            return
+        }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        try encoder.encode(items).write(to: fileURL, options: .atomic)
+    }
+}
+
+// MARK: - Ephemeral flock helper
+
+enum LockAttempt {
+    case acquired
+    case busy
+    case failed(Int32)
+}
+
+/// A non-blocking `flock` handle. Locks die with the file descriptor, so a crashed
+/// hook never leaves a stale lock behind (unlike pid files).
+final class FileLockHandle {
+    private var descriptor: Int32
+    private var locked = false
+
+    init?(url: URL, create: Bool = true) {
+        if create {
+            try? FileManager.default.createDirectory(
+                at: url.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+        }
+        let fd = create ? open(url.path, O_CREAT | O_RDWR, 0o644) : open(url.path, O_RDWR)
+        guard fd >= 0 else { return nil }
+        descriptor = fd
+    }
+
+    deinit {
+        close()
+    }
+
+    func attemptLock() -> LockAttempt {
+        guard descriptor >= 0 else { return .failed(EBADF) }
+        if locked { return .acquired }
+        if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
+            locked = true
+            return .acquired
+        }
+        let code = errno
+        return code == EWOULDBLOCK ? .busy : .failed(code)
+    }
+
+    /// Blocks until the lock is free. Only for short read-modify-write sections:
+    /// the kernel drops the lock if the holder dies.
+    @discardableResult
+    func lockBlocking() -> Bool {
+        guard descriptor >= 0 else { return false }
+        if locked { return true }
+        guard flock(descriptor, LOCK_EX) == 0 else { return false }
+        locked = true
+        return true
+    }
+
+    func unlock() {
+        guard locked, descriptor >= 0 else { return }
+        _ = flock(descriptor, LOCK_UN)
+        locked = false
+    }
+
+    func close() {
+        guard descriptor >= 0 else { return }
+        unlock()
+        _ = Darwin.close(descriptor)
+        descriptor = -1
+    }
+
+    /// True when some other process (or handle) currently holds the lock.
+    /// Read-only: a missing lock file means nobody is running.
+    static func isHeld(_ url: URL) -> Bool {
+        guard let handle = FileLockHandle(url: url, create: false) else { return false }
+        defer { handle.close() }
+        switch handle.attemptLock() {
+        case .busy:
+            return true
+        case .acquired:
+            handle.unlock()
+            return false
+        case .failed:
+            return false
+        }
+    }
+}
+
+// MARK: - Revisit waiter
+
+/// Watches for wake / unlock and replays the queued glow once the user is back.
+public enum RevisitWaiter {
+    public static let lockName = "revisit.lock"
+    public static let unlockNotification = Notification.Name("com.apple.screenIsUnlocked")
+
+    /// Pure gating rule: never replay onto a locked, sleeping or off-console session.
+    public static func shouldReplay(
+        snapshot: PresenceSnapshot,
+        wasTriggeredByWakeOrUnlock: Bool,
+        idleThresholdSeconds: Int
+    ) -> Bool {
+        if snapshot.isScreenLocked || snapshot.isDisplayAsleep || !snapshot.isOnConsole { return false }
+        if wasTriggeredByWakeOrUnlock { return true }
+        // The human just moved the mouse or typed.
+        return snapshot.idleSeconds < min(5.0, Double(max(idleThresholdSeconds, 1)))
+    }
+
+    public static func isWatcherRunning(stateDir: URL) -> Bool {
+        FileLockHandle.isHeld(stateDir.appendingPathComponent(lockName))
+    }
+
+    /// Blocks until the glow can be replayed, then flashes it. Only one waiter ever
+    /// runs: extra hooks see the held lock and exit immediately. `onReplay` replaces
+    /// the flash so the wait/replay path can be tested without painting the screen.
+    @discardableResult
+    public static func watchAndReplay(
+        stateDir: URL,
+        maxWaitSeconds: Int,
+        idleThresholdSeconds: Int,
+        presence: PresenceProvider = LivePresenceProvider(),
+        onReplay: ((PendingAura) -> Void)? = nil
+    ) -> Int32 {
+        guard let lock = FileLockHandle(url: stateDir.appendingPathComponent(lockName)) else { return 0 }
+        defer { lock.close() }
+        switch lock.attemptLock() {
+        case .acquired:
+            break
+        case .busy, .failed:
+            return 0
+        }
+        defer { lock.unlock() }
+
+        let queue = PendingQueue(directory: stateDir)
+        let maxWait = max(maxWaitSeconds, 0)
+        guard queue.top(maxWaitSeconds: maxWait) != nil else { return 0 }
+
+        let signals = WakeSignals()
+        defer { signals.stop() }
+
+        let deadline = Date().addingTimeInterval(Double(maxWait))
+        while !CancelFlag.shared.isCancelled {
+            guard queue.top(maxWaitSeconds: maxWait) != nil else { return 0 }
+            if shouldReplay(
+                snapshot: presence.snapshot(),
+                wasTriggeredByWakeOrUnlock: signals.triggered,
+                idleThresholdSeconds: idleThresholdSeconds
+            ) {
+                // Let the unlock / wake animation settle before painting.
+                guard settle(seconds: 0.35) else { return 0 }
+                guard let item = queue.takeTopAndClear(maxWaitSeconds: maxWait) else { return 0 }
+                if let onReplay {
+                    onReplay(item)
+                } else {
+                    _ = ScreenEdgeGlowActuator().flash(
+                        .init(
+                            colorHex: item.colorHex,
+                            colors: item.colors,
+                            durationMs: item.durationMs,
+                            display: item.display
+                        )
+                    )
+                }
+                return 0
+            }
+            if Date() >= deadline { break }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.5))
+        }
+        return 0
+    }
+
+    /// Sleeps in short slices so SIGINT/SIGTERM still cancel promptly.
+    private static func settle(seconds: Double) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if CancelFlag.shared.isCancelled { return false }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+        }
+        return !CancelFlag.shared.isCancelled
+    }
+}
+
+/// Wake / unlock notifications for the waiter, owned by one small object so the
+/// observers are always removed again.
+final class WakeSignals: @unchecked Sendable {
+    private let workspaceCenter: NotificationCenter
+    private let distributedCenter: DistributedNotificationCenter
+    private var observers: [NSObjectProtocol] = []
+    private let lock = NSLock()
+    private var fired = false
+
+    init(
+        workspaceCenter: NotificationCenter = NSWorkspace.shared.notificationCenter,
+        distributedCenter: DistributedNotificationCenter = .default()
+    ) {
+        self.workspaceCenter = workspaceCenter
+        self.distributedCenter = distributedCenter
+
+        for name in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification] {
+            observers.append(workspaceCenter.addObserver(forName: name, object: nil, queue: nil) { [weak self] _ in
+                self?.mark()
+            })
+        }
+        observers.append(distributedCenter.addObserver(
+            forName: RevisitWaiter.unlockNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] _ in
+            self?.mark()
+        })
+    }
+
+    deinit {
+        stop()
+    }
+
+    var triggered: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return fired
+    }
+
+    func mark() {
+        lock.lock()
+        fired = true
+        lock.unlock()
+    }
+
+    func stop() {
+        lock.lock()
+        let tokens = observers
+        observers = []
+        lock.unlock()
+        for token in tokens {
+            workspaceCenter.removeObserver(token)
+            distributedCenter.removeObserver(token)
+        }
+    }
+}

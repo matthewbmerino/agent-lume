@@ -65,17 +65,20 @@ public final class ScreenEdgeGlowActuator {
         public var colors: [String]
         public var durationMs: Int
         public var cornerRadius: CGFloat
+        public var display: DisplayTarget
 
         public init(
             colorHex: String,
             colors: [String]? = nil,
             durationMs: Int = Preset.defaultDurationMs,
-            cornerRadius: CGFloat = 18
+            cornerRadius: CGFloat = 18,
+            display: DisplayTarget = .all
         ) {
             self.colorHex = colorHex
             self.colors = (colors?.isEmpty == false) ? colors! : [colorHex]
             self.durationMs = durationMs
             self.cornerRadius = cornerRadius
+            self.display = display
         }
     }
 
@@ -162,7 +165,7 @@ public final class ScreenEdgeGlowActuator {
         }
         let specularCG = closedCGColors(specularPalette)
 
-        for screen in NSScreen.screens {
+        for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
             let frame = screen.frame
             guard frame.width > 1, frame.height > 1 else { continue }
             let scale = max(1.0, screen.backingScaleFactor)

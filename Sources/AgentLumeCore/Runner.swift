@@ -14,6 +14,15 @@ public struct NotifyOptions: Equatable {
     public var durationMs: Int?
     public var detach: Bool = false
     public var dryRun: Bool = false
+    /// nil keeps the configured mode.
+    public var mode: NotificationMode?
+    /// Caller agent identity for calm-mode filtering (e.g. "hermes" when firing "error").
+    public var source: String?
+    /// nil keeps the configured display.
+    public var display: DisplayTarget?
+    /// nil keeps the configured behaviour; true forces revisit, false never defers.
+    public var revisit: Bool?
+    public var revisitIdleSeconds: Int?
     public init() {}
 }
 
@@ -21,6 +30,7 @@ public struct ShowcaseOptions: Equatable {
     /// nil cycles every brand palette; otherwise play just this preset.
     public var agent: String?
     public var colors: String?
+    public var display: DisplayTarget?
     public init() {}
 }
 
@@ -32,7 +42,36 @@ public struct SetupOptions: Equatable {
     public var remove: Bool = false
     public var noPreview: Bool = false
     public var binary: String?
+    /// Optional mode to write during setup (nil prompts interactively or keeps default/existing).
+    public var mode: NotificationMode?
     public init() {}
+}
+
+public enum RevisitAction: Equatable {
+    case status
+    case replay
+    case clear
+    case watch(idleSeconds: Int?, maxWaitSeconds: Int?)
+}
+
+public enum AwakeAction: Equatable {
+    case start
+    case stop
+    case status
+    case clear
+    case hold
+    case run
+}
+
+public struct AwakeOptions: Equatable {
+    public var action: AwakeAction = .status
+    public var session: String?
+    public var ttlSeconds: Int?
+    public var minBatteryPercent: Int?
+    public var command: [String] = []
+    public init(action: AwakeAction = .status) {
+        self.action = action
+    }
 }
 
 public enum CLICommand: Equatable {
@@ -41,7 +80,10 @@ public enum CLICommand: Equatable {
     case notify(NotifyOptions)
     case showcase(ShowcaseOptions)
     case setup(SetupOptions)
+    case mode(NotificationMode?)
     case hook(HookCLIKind, dryRun: Bool)
+    case revisit(RevisitAction)
+    case awake(AwakeOptions)
     case configShow(path: String?)
     case configInit(path: String?, overwrite: Bool)
 }
@@ -66,14 +108,18 @@ public enum CLIError: Error, Equatable, CustomStringConvertible {
 
 public enum CLIParser {
     public static let usageText = """
-    agent-lume — a screen-edge glow for AI coding agents
+    agent-lume — a screen-edge glow for AI agents
 
     USAGE
       agent-lume notify --agent <antigravity|hermes|claude|codex|grok|gemini|approval|error|custom> [options]
-      agent-lume showcase [--agent <name>] [--colors <csv>]
+      agent-lume showcase [--agent <name>] [--colors <csv>] [--display <all|cursor|main>]
       agent-lume setup [claude|antigravity|codex|hermes ...] [options]
+      agent-lume mode [calm|lively]
       agent-lume hook-agy [--dry-run]
       agent-lume hook-hermes [--dry-run]
+      agent-lume revisit <status|replay|clear|watch> [options]
+      agent-lume awake <start|stop|status|clear|hold> [options]
+      agent-lume awake [--ttl <sec>] [--min-battery <pct>] -- <command...>
       agent-lume config <init|show> [--path <file>] [--force]
       agent-lume help | version
 
@@ -92,8 +138,33 @@ public enum CLIParser {
       --agent <name>       Preset to fire (see PRESETS; aliases accepted)
       --colors <csv>       Override the palette, e.g. '#4285F4,#34A853,#FBBC05'
       --duration <ms>      Aura length in milliseconds (300-15000, default 2200)
+      --display <all|cursor|main>  Display to glow on (default: all)
+      --mode <calm|lively>         Override mode (calm = top-level only, lively = all agents)
+      --source <agent>             Caller agent identity (used by hooks for calm filtering)
+      --no-revisit         Glow right away, even while you are away
+      --revisit            Defer while away, then replay when you are back
+      --revisit-idle <sec> Idle time before "away" (0 = only when locked or asleep);
+                           not valid together with --no-revisit
       --detach             Re-exec in the background and return immediately
       --dry-run            Print the resolved plan, draw nothing
+
+    REVISIT
+      agent-lume revisit status                          Queued glows, waiter state
+      agent-lume revisit replay                          Paint the queued glow now
+      agent-lume revisit clear                           Drop the queue
+      agent-lume revisit watch [--idle <sec>] [--max-wait <sec>]
+                                                         Wait for wake or unlock, then replay
+
+    AWAKE
+      agent-lume awake start [--session <id>] [--ttl <sec>] [--min-battery <pct>]
+      agent-lume awake stop [--session <id>]
+      agent-lume awake status
+      agent-lume awake clear
+      agent-lume awake hold                              Internal singleton holder
+      agent-lume awake [--ttl <sec>] [--min-battery <pct>] -- <command...>
+                                                         Keep the Mac awake while a command runs
+      leases are keyed by --session (default "default"): concurrent agents should
+      pass their own id, since a second start on the same id refreshes the first.
 
     SETUP OPTIONS
       <agent>              claude, antigravity, codex, hermes (aliases accepted)
@@ -101,16 +172,25 @@ public enum CLIParser {
       --dry-run            Show what would change, write nothing
       --remove             Remove agent-lume hooks again
       --binary <path>      Hook command to write (default: this executable)
+      --mode <calm|lively> Set notification mode without prompting (default: calm)
       --no-preview         Skip the celebratory aura
     SETUP EXAMPLES
       agent-lume setup
       agent-lume setup claude codex --yes
+      agent-lume setup --mode lively --yes
       agent-lume setup --remove
+
+    MODE
+      agent-lume mode                Show the active mode (calm or lively)
+      agent-lume mode calm           Only the top-level agent glows (+ approvals)
+      agent-lume mode lively         Every agent and subagent glows as it finishes
 
     EXAMPLES
       agent-lume showcase
       agent-lume notify --agent claude --detach
+      agent-lume notify --agent claude --display cursor
       agent-lume notify --agent custom --colors '#FF9F0A,#FFD60A' --duration 2600
+      agent-lume awake -- ./run-tests.sh
       echo '{"terminationReason":"ERROR"}' | agent-lume hook-agy
     """
 
@@ -133,10 +213,16 @@ public enum CLIParser {
             return .showcase(try parseShowcase(args))
         case "setup":
             return .setup(try parseSetup(args))
+        case "mode":
+            return .mode(try parseMode(args))
         case "hook-agy":
             return .hook(.agy, dryRun: try parseHookFlags(args))
         case "hook-hermes":
             return .hook(.hermes, dryRun: try parseHookFlags(args))
+        case "revisit":
+            return .revisit(try parseRevisit(args))
+        case "awake":
+            return .awake(try parseAwake(args))
         case "config":
             return try parseConfig(args)
         default:
@@ -160,6 +246,24 @@ public enum CLIParser {
                     throw CLIError.invalidValue(flag: flag, value: raw)
                 }
                 options.durationMs = ms
+            case "--display":
+                options.display = try displayTarget(args, &index, flag: flag)
+            case "--mode":
+                options.mode = try notificationMode(args, &index, flag: flag)
+            case "--source":
+                options.source = try value(args, &index, flag: flag).lowercased()
+            case "--revisit":
+                options.revisit = true
+                index += 1
+            case "--no-revisit":
+                options.revisit = false
+                index += 1
+            case "--revisit-idle", "--revisit-idle-seconds":
+                let raw = try value(args, &index, flag: flag)
+                guard let seconds = Int(raw), seconds >= 0 else {
+                    throw CLIError.invalidValue(flag: flag, value: raw)
+                }
+                options.revisitIdleSeconds = seconds
             case "--detach":
                 options.detach = true
                 index += 1
@@ -170,6 +274,9 @@ public enum CLIParser {
                 if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
                 throw CLIError.unknownCommand(flag)
             }
+        }
+        if options.revisit == false, let idle = options.revisitIdleSeconds {
+            throw CLIError.invalidValue(flag: "--revisit-idle", value: "\(idle) with --no-revisit")
         }
         return options
     }
@@ -184,6 +291,8 @@ public enum CLIParser {
                 options.agent = try value(args, &index, flag: flag).lowercased()
             case "--colors", "--color", "--colours", "--colour":
                 options.colors = try value(args, &index, flag: flag)
+            case "--display":
+                options.display = try displayTarget(args, &index, flag: flag)
             default:
                 if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
                 throw CLIError.unknownCommand(flag)
@@ -212,6 +321,8 @@ public enum CLIParser {
                 index += 1
             case "--binary", "--path":
                 options.binary = try value(args, &index, flag: flag)
+            case "--mode":
+                options.mode = try notificationMode(args, &index, flag: flag)
             default:
                 if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
                 guard let agent = SetupAgent.resolve(flag) else {
@@ -222,6 +333,29 @@ public enum CLIParser {
             }
         }
         return options
+    }
+
+    private static func parseMode(_ args: [String]) throws -> NotificationMode? {
+        guard !args.isEmpty else { return nil }
+        let raw = args[0]
+        if raw.hasPrefix("-") { throw CLIError.unknownFlag(raw) }
+        guard let mode = NotificationMode.resolve(raw) else {
+            throw CLIError.invalidValue(flag: "mode", value: raw)
+        }
+        if args.count > 1 {
+            let extra = args[1]
+            if extra.hasPrefix("-") { throw CLIError.unknownFlag(extra) }
+            throw CLIError.unknownCommand(extra)
+        }
+        return mode
+    }
+
+    private static func notificationMode(_ args: [String], _ index: inout Int, flag: String) throws -> NotificationMode {
+        let raw = try value(args, &index, flag: flag)
+        guard let mode = NotificationMode.resolve(raw) else {
+            throw CLIError.invalidValue(flag: flag, value: raw)
+        }
+        return mode
     }
 
     private static func parseHookFlags(_ args: [String]) throws -> Bool {
@@ -235,6 +369,98 @@ public enum CLIParser {
             }
         }
         return dryRun
+    }
+
+    private static func parseRevisit(_ args: [String]) throws -> RevisitAction {
+        guard let sub = args.first, !sub.hasPrefix("-") else {
+            throw CLIError.missingValue("revisit <status|replay|clear|watch>")
+        }
+        var index = 1
+        switch sub {
+        case "watch":
+            var idle: Int?
+            var maxWait: Int?
+            while index < args.count {
+                let flag = args[index]
+                switch flag {
+                case "--idle", "--revisit-idle":
+                    let raw = try value(args, &index, flag: flag)
+                    guard let seconds = Int(raw), seconds >= 0 else {
+                        throw CLIError.invalidValue(flag: flag, value: raw)
+                    }
+                    idle = seconds
+                case "--max-wait", "--max-wait-seconds":
+                    let raw = try value(args, &index, flag: flag)
+                    guard let seconds = Int(raw), seconds > 0 else {
+                        throw CLIError.invalidValue(flag: flag, value: raw)
+                    }
+                    maxWait = seconds
+                default:
+                    throw CLIError.unknownFlag(flag)
+                }
+            }
+            return .watch(idleSeconds: idle, maxWaitSeconds: maxWait)
+        case "status", "replay", "clear":
+            if index < args.count { throw CLIError.unknownFlag(args[index]) }
+            if sub == "status" { return .status }
+            return sub == "replay" ? .replay : .clear
+        default:
+            throw CLIError.unknownCommand("revisit \(sub)")
+        }
+    }
+
+    private static func parseAwake(_ args: [String]) throws -> AwakeOptions {
+        var options = AwakeOptions()
+        guard !args.isEmpty else { return options }
+
+        if let separator = args.firstIndex(of: "--") {
+            let flags = Array(args[..<separator])
+            let command = Array(args[(separator + 1)...])
+            guard !command.isEmpty else { throw CLIError.missingValue("awake -- <command>") }
+            try applyAwakeFlags(flags, to: &options)
+            options.action = .run
+            options.command = command
+            return options
+        }
+
+        guard let sub = args.first, !sub.hasPrefix("-") else {
+            throw CLIError.missingValue("awake <start|stop|status|clear|hold>")
+        }
+        switch sub {
+        case "start": options.action = .start
+        case "stop": options.action = .stop
+        case "status": options.action = .status
+        case "clear": options.action = .clear
+        case "hold": options.action = .hold
+        default: throw CLIError.unknownCommand("awake \(sub)")
+        }
+        try applyAwakeFlags(Array(args.dropFirst()), to: &options)
+        return options
+    }
+
+    private static func applyAwakeFlags(_ args: [String], to options: inout AwakeOptions) throws {
+        var index = 0
+        while index < args.count {
+            let flag = args[index]
+            switch flag {
+            case "--session":
+                options.session = try value(args, &index, flag: flag)
+            case "--ttl", "--ttl-seconds":
+                let raw = try value(args, &index, flag: flag)
+                guard let seconds = Int(raw), seconds > 0 else {
+                    throw CLIError.invalidValue(flag: flag, value: raw)
+                }
+                options.ttlSeconds = seconds
+            case "--min-battery", "--min-battery-percent":
+                let raw = try value(args, &index, flag: flag)
+                guard let percent = Int(raw), percent >= 0, percent <= 100 else {
+                    throw CLIError.invalidValue(flag: flag, value: raw)
+                }
+                options.minBatteryPercent = percent
+            default:
+                throw CLIError.unknownFlag(flag)
+            }
+        }
     }
 
     private static func parseConfig(_ args: [String]) throws -> CLICommand {
@@ -261,6 +487,14 @@ public enum CLIParser {
         case "init": return .configInit(path: path, overwrite: overwrite)
         default: throw CLIError.unknownCommand("config \(sub)")
         }
+    }
+
+    private static func displayTarget(_ args: [String], _ index: inout Int, flag: String) throws -> DisplayTarget {
+        let raw = try value(args, &index, flag: flag)
+        guard let target = DisplayTarget.resolve(raw) else {
+            throw CLIError.invalidValue(flag: flag, value: raw)
+        }
+        return target
     }
 
     private static func value(_ args: [String], _ index: inout Int, flag: String) throws -> String {
@@ -301,6 +535,13 @@ public enum Detacher {
     @discardableResult
     public static func respawn(arguments: [String]) -> Bool {
         guard !isAlreadyDetached() else { return false }
+        return spawn(arguments: arguments)
+    }
+
+    /// Unconditional spawn of a background helper. Used for `awake hold`, which must
+    /// still start from inside an already-detached hook process.
+    @discardableResult
+    public static func spawn(arguments: [String]) -> Bool {
         guard let executable = executablePath() else {
             PulseLog.warn("detach: cannot resolve own executable path; running inline")
             return false
@@ -370,38 +611,129 @@ public enum StdInReader {
 
 public struct Runner {
     public var config: PulseConfig
+    public var presenceProvider: PresenceProvider
+    public var stateDir: URL
+    public var environment: [String: String]
+    /// Test seam: when set, an away glow is handed over instead of spawning a
+    /// waiter or drawing, so the whole defer path runs hermetically.
+    public var onDefer: ((PendingAura) -> Void)?
+    /// Test seam: called when calm mode suppresses a delegated/subagent glow.
+    public var onSuppress: ((String) -> Void)?
 
-    public init(config: PulseConfig = .defaultConfig) {
+    public init(
+        config: PulseConfig = .defaultConfig,
+        presenceProvider: PresenceProvider = LivePresenceProvider(),
+        stateDir: URL = StateDirectory.defaultURL(),
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        onDefer: ((PendingAura) -> Void)? = nil,
+        onSuppress: ((String) -> Void)? = nil
+    ) {
         self.config = config
+        self.presenceProvider = presenceProvider
+        self.stateDir = stateDir
+        self.environment = environment
+        self.onDefer = onDefer
+        self.onSuppress = onSuppress
     }
 
-    /// Draws the aura for the request. AppKit work runs on the main thread; the
-    /// call returns after ~durationMs. Soft-fails (0) without a window server so
-    /// hooks never report failure.
+    /// Draws the aura for the request, or stashes it when nobody is at the machine.
+    /// AppKit work runs on the main thread; the call returns after ~durationMs.
+    /// Soft-fails (0) without a window server so hooks never report failure.
     @discardableResult
     public func execute(_ request: PulseRequest) -> Int32 {
         SignalTrap.install()
         guard !CancelFlag.shared.isCancelled else { return 0 }
 
+        if let reason = DelegationFilter.suppressionReason(
+            mode: request.mode,
+            preset: request.agent,
+            sourceAgent: request.sourceAgent,
+            environment: environment
+        ) {
+            PulseLog.debug("notify: suppressed (\(reason))")
+            onSuppress?(reason)
+            return 0
+        }
+
+        if request.revisit,
+           presenceProvider.snapshot().isAway(idleThresholdSeconds: request.revisitIdleSeconds) {
+            return deferGlow(request)
+        }
+
+        draw(request)
+        return 0
+    }
+
+    /// Queues the glow and arranges for it to be replayed on return.
+    private func deferGlow(_ request: PulseRequest) -> Int32 {
+        let pending = PendingAura(
+            agent: request.agent,
+            colorHex: request.colorHex,
+            colors: request.colors,
+            durationMs: request.durationMs,
+            display: request.display
+        )
+        let maxWait = config.resolvedRevisitMaxWaitSeconds
+        do {
+            try PendingQueue(directory: stateDir).record(pending, maxWaitSeconds: maxWait)
+        } catch {
+            PulseLog.warn("revisit: could not queue glow (\(error.localizedDescription)); glowing now")
+            draw(request)
+            return 0
+        }
+
+        if let onDefer {
+            onDefer(pending)
+            return 0
+        }
+        if Detacher.isAlreadyDetached() {
+            return RevisitWaiter.watchAndReplay(
+                stateDir: stateDir,
+                maxWaitSeconds: maxWait,
+                idleThresholdSeconds: request.revisitIdleSeconds,
+                presence: presenceProvider
+            )
+        }
+        // Foreground call: hand the wait to a background watcher so the shell returns.
+        // A waiter already on duty will pick the new entry up on its next poll.
+        if !RevisitWaiter.isWatcherRunning(stateDir: stateDir) {
+            _ = Detacher.respawn(arguments: [
+                "revisit", "watch",
+                "--idle", "\(request.revisitIdleSeconds)",
+                "--max-wait", "\(maxWait)",
+            ])
+        }
+        return 0
+    }
+
+    private func draw(_ request: PulseRequest) {
         let drew = ScreenEdgeGlowActuator().flash(
             .init(
                 colorHex: request.colorHex,
                 colors: request.colors,
-                durationMs: request.durationMs
+                durationMs: request.durationMs,
+                display: request.display
             )
         )
         if !drew { PulseLog.debug("aura: skipped") }
-        return 0
     }
 
     /// Human-readable plan used by --dry-run (nothing is drawn).
     public func describe(_ request: PulseRequest) -> String {
-        [
+        var parts = [
             "agent=\(request.agent)",
             "color=\(request.colorHex)",
             "colors=\(request.colors.count)",
             "durationMs=\(request.durationMs)",
             "detach=\(request.detach)",
-        ].joined(separator: " ")
+            "mode=\(request.mode.rawValue)",
+            "display=\(request.display.rawValue)",
+            "revisit=\(request.revisit)",
+            "revisitIdleSeconds=\(request.revisitIdleSeconds)",
+        ]
+        if let source = request.sourceAgent {
+            parts.append("source=\(source)")
+        }
+        return parts.joined(separator: " ")
     }
 }
