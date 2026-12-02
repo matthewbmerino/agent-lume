@@ -603,6 +603,7 @@ public struct PulseRequest: Equatable {
     public var colors: [String]
     public var durationMs: Int
     public var detach: Bool
+    public var hold: Bool
     public var mode: NotificationMode
     public var sourceAgent: String?
     public var display: DisplayTarget
@@ -612,6 +613,7 @@ public struct PulseRequest: Equatable {
     public init(
         preset: Preset,
         detach: Bool,
+        hold: Bool = false,
         mode: NotificationMode = NotificationMode.defaultMode,
         sourceAgent: String? = nil,
         display: DisplayTarget = .all,
@@ -623,6 +625,7 @@ public struct PulseRequest: Equatable {
         self.colors = preset.colors.isEmpty ? [preset.colorHex] : preset.colors
         self.durationMs = preset.durationMs
         self.detach = detach
+        self.hold = hold
         self.mode = mode
         self.sourceAgent = sourceAgent.map { Preset.canonicalName($0) }
         self.display = display
@@ -636,6 +639,7 @@ public struct PulseRequest: Equatable {
         colorsCSV: String?,
         durationMs: Int?,
         detach: Bool,
+        hold: Bool = false,
         mode: NotificationMode = NotificationMode.defaultMode,
         sourceAgent: String? = nil,
         display: DisplayTarget = .all,
@@ -655,6 +659,7 @@ public struct PulseRequest: Equatable {
         return PulseRequest(
             preset: finalPreset,
             detach: detach,
+            hold: hold,
             mode: mode,
             sourceAgent: sourceAgent,
             display: display,

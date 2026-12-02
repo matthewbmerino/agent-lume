@@ -99,12 +99,21 @@ enum MetalBorderAura {
         // Seamless angle around the screen perimeter.
         float theta = atan2(p.y, p.x);
         float t = u.time;
-        float progress = clamp(t / max(u.duration, 0.01), 0.0, 1.0);
 
-        // Smooth Apple-style bloom in and dissolve out.
-        float envIn = smoothstep(0.0, 0.19, progress);
-        float envOut = 1.0 - smoothstep(0.69, 1.0, progress);
-        float breathe = 0.89 + 0.11 * sin(progress * 6.2831853 * 1.25);
+        // Smooth Apple-style bloom in and dissolve out (or gentle continuous breath when duration < 0).
+        float envIn;
+        float envOut;
+        float breathe;
+        if (u.duration < 0.0) {
+            envIn = smoothstep(0.0, 0.35, t);
+            envOut = 1.0;
+            breathe = 0.86 + 0.14 * sin(t * 2.4);
+        } else {
+            float progress = clamp(t / max(u.duration, 0.01), 0.0, 1.0);
+            envIn = smoothstep(0.0, 0.19, progress);
+            envOut = 1.0 - smoothstep(0.69, 1.0, progress);
+            breathe = 0.89 + 0.11 * sin(progress * 6.2831853 * 1.25);
+        }
         float envelope = envIn * envOut * breathe;
 
         // Wave along the bezel.
@@ -211,11 +220,37 @@ enum MetalBorderAura {
             let rgb = palette[idx % palette.count]
             return SIMD4<Float>(Float(rgb.r), Float(rgb.g), Float(rgb.b), 1.0)
         }
+        // Bright, luminous "greenlight" palette used when a `--hold` aura receives SIGUSR1 (approved).
+        let approvedHexes = [
+            "#30D158", // Apple vibrant greenlight
+            "#86EFAC", // bright sunlit mint
+            "#4ADE80", // electric light green
+            "#BBF7D0", // luminous pale greenlight crest
+            "#5AF57A", // vivid greenlight
+            "#A7F3B8", // airy pastel green
+            "#34E865", // bright go-green
+            "#DCFCE7", // soft white-green highlight
+        ]
+        let approvedPadded = (0..<8).map { idx -> SIMD4<Float> in
+            let rgb = RGB(hex: approvedHexes[idx % approvedHexes.count]) ?? RGB(r: 0.13, g: 0.77, b: 0.37)
+            return SIMD4<Float>(Float(rgb.r), Float(rgb.g), Float(rgb.b), 1.0)
+        }
         let colorCount = Int32(min(palette.count, 8))
 
         let start = CACurrentMediaTime()
-        runLoop(duration: duration + 0.04, windows: surfaces.map { $0.window }) {
+        let shaderDuration: Float = options.hold ? -1.0 : Float(duration)
+        let loopDuration: TimeInterval = options.hold ? 180.0 : (duration + 0.04)
+        runLoop(duration: loopDuration, fadeOutOnCancel: options.hold, windows: surfaces.map { $0.window }) { approveMix in
             autoreleasepool {
+                let mixT = max(Float(0), min(Float(1), approveMix))
+                let active: [SIMD4<Float>]
+                if mixT > 0 {
+                    active = (0..<8).map { idx in
+                        padded[idx] + (approvedPadded[idx] - padded[idx]) * mixT
+                    }
+                } else {
+                    active = padded
+                }
                 for surface in surfaces {
                     guard let drawable = surface.layer.nextDrawable(),
                           let cmdBuf = queue.makeCommandBuffer() else { continue }
@@ -233,10 +268,10 @@ enum MetalBorderAura {
                     var uniforms = CausticUniforms(
                         resolution: res,
                         time: Float(CACurrentMediaTime() - start),
-                        duration: Float(duration),
+                        duration: shaderDuration,
                         colorCount: colorCount,
-                        c0: padded[0], c1: padded[1], c2: padded[2], c3: padded[3],
-                        c4: padded[4], c5: padded[5], c6: padded[6], c7: padded[7]
+                        c0: active[0], c1: active[1], c2: active[2], c3: active[3],
+                        c4: active[4], c5: active[5], c6: active[6], c7: active[7]
                     )
                     encoder.setRenderPipelineState(pipeline)
                     encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CausticUniforms>.stride, index: 0)
@@ -271,12 +306,51 @@ enum MetalBorderAura {
         return window
     }
 
+    private static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 0.0001)))
+        return t * t * (3.0 - 2.0 * t)
+    }
+
     /// Spins the main run loop at ~125 Hz (one frame per Metal tick) for `duration`.
-    private static func runLoop(duration: TimeInterval, windows: [NSWindow], onTick: (() -> Void)? = nil) {
+    private static func runLoop(
+        duration: TimeInterval,
+        fadeOutOnCancel: Bool = false,
+        windows: [NSWindow],
+        onTick: ((Float) -> Void)? = nil
+    ) {
         let deadline = Date().addingTimeInterval(duration)
         while Date() < deadline && !CancelFlag.shared.isCancelled {
-            onTick?()
+            onTick?(0)
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.008))
+        }
+        if fadeOutOnCancel {
+            let approved = CancelFlag.shared.isApproved
+            let fadeStart = CACurrentMediaTime()
+            if approved {
+                // Crisp crimson -> bright greenlight morph over 180ms, brief luminous hold,
+                // then silky S-curve dissolve out by 860ms.
+                let totalDuration = 0.86
+                while true {
+                    let elapsed = CACurrentMediaTime() - fadeStart
+                    let colorMix = Float(smoothstep(0.0, 0.18, elapsed))
+                    let fadeOut = 1.0 - smoothstep(0.34, totalDuration, elapsed)
+                    for window in windows { window.alphaValue = fadeOut }
+                    onTick?(colorMix)
+                    if elapsed >= totalDuration { break }
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.008))
+                }
+            } else {
+                // Cancelled / denied: keep crimson and smoothly dissolve over 280ms.
+                let fadeDuration = 0.28
+                while true {
+                    let elapsed = CACurrentMediaTime() - fadeStart
+                    let alpha = 1.0 - smoothstep(0.0, fadeDuration, elapsed)
+                    for window in windows { window.alphaValue = alpha }
+                    onTick?(0)
+                    if elapsed >= fadeDuration { break }
+                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.008))
+                }
+            }
         }
         for window in windows {
             window.alphaValue = 0

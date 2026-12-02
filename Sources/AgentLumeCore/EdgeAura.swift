@@ -22,11 +22,16 @@ public enum PulseLog {
 
 // MARK: - Cancellation
 
-/// Process-wide cancellation flag set from SIGINT/SIGTERM/SIGHUP handlers.
+/// Process-wide cancellation / resolution flag set from signal handlers.
 ///
 /// The storage is a heap Int32: aligned 32-bit loads/stores are single-instruction
 /// on arm64/x86_64, so a signal handler can set it without allocating or locking
 /// (async-signal-safe) and the render loops observe it between frames.
+///
+/// Values:
+///   0 = running
+///   1 = cancelled (SIGINT/SIGTERM/SIGHUP -> fade out current color)
+///   2 = approved  (SIGUSR1 -> fluidly morph to green and dissolve)
 public final class CancelFlag {
     public static let shared = CancelFlag()
     private let storage: UnsafeMutablePointer<Int32>
@@ -45,9 +50,18 @@ public final class CancelFlag {
         storage.pointee != 0
     }
 
+    public var isApproved: Bool {
+        storage.pointee == 2
+    }
+
     /// Async-signal-safe: single store, no allocation, no locks.
     public func request() {
         storage.pointee = 1
+    }
+
+    /// Async-signal-safe: signals a hold aura to morph to approval green and dissolve.
+    public func requestApprove() {
+        storage.pointee = 2
     }
 
     public func reset() {
@@ -66,19 +80,23 @@ public final class ScreenEdgeGlowActuator {
         public var durationMs: Int
         public var cornerRadius: CGFloat
         public var display: DisplayTarget
+        /// When true, the aura stays gently breathing until SIGTERM/SIGINT (capped at 180s).
+        public var hold: Bool
 
         public init(
             colorHex: String,
             colors: [String]? = nil,
             durationMs: Int = Preset.defaultDurationMs,
             cornerRadius: CGFloat = 18,
-            display: DisplayTarget = .all
+            display: DisplayTarget = .all,
+            hold: Bool = false
         ) {
             self.colorHex = colorHex
             self.colors = (colors?.isEmpty == false) ? colors! : [colorHex]
             self.durationMs = durationMs
             self.cornerRadius = cornerRadius
             self.display = display
+            self.hold = hold
         }
     }
 
@@ -265,19 +283,32 @@ public final class ScreenEdgeGlowActuator {
             auroraRoot.addSublayer(rimLayer)
 
             // Master Apple-curve opacity envelope: fast silky bloom, breathing hold, soft dissolve.
-            let envelope = CAKeyframeAnimation(keyPath: "opacity")
-            envelope.values = [0.0, 1.0, 0.86, 1.0, 0.0]
-            envelope.keyTimes = [0.0, 0.14, 0.48, 0.72, 1.0]
-            envelope.duration = duration
-            envelope.timingFunctions = [
-                CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
-                CAMediaTimingFunction(name: .easeInEaseOut),
-                CAMediaTimingFunction(name: .easeInEaseOut),
-                CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
-            ]
-            envelope.fillMode = .both
-            envelope.isRemovedOnCompletion = false
-            auroraRoot.add(envelope, forKey: "aurora-envelope")
+            if options.hold {
+                let breathe = CAKeyframeAnimation(keyPath: "opacity")
+                breathe.values = [0.85, 1.0, 0.85]
+                breathe.keyTimes = [0.0, 0.5, 1.0]
+                breathe.duration = 2.4
+                breathe.repeatCount = .infinity
+                breathe.timingFunctions = [
+                    CAMediaTimingFunction(name: .easeInEaseOut),
+                    CAMediaTimingFunction(name: .easeInEaseOut),
+                ]
+                auroraRoot.add(breathe, forKey: "aurora-envelope")
+            } else {
+                let envelope = CAKeyframeAnimation(keyPath: "opacity")
+                envelope.values = [0.0, 1.0, 0.86, 1.0, 0.0]
+                envelope.keyTimes = [0.0, 0.14, 0.48, 0.72, 1.0]
+                envelope.duration = duration
+                envelope.timingFunctions = [
+                    CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
+                    CAMediaTimingFunction(name: .easeInEaseOut),
+                    CAMediaTimingFunction(name: .easeInEaseOut),
+                    CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
+                ]
+                envelope.fillMode = .both
+                envelope.isRemovedOnCompletion = false
+                auroraRoot.add(envelope, forKey: "aurora-envelope")
+            }
 
             window.contentView = content
             window.orderFrontRegardless()
@@ -286,9 +317,22 @@ public final class ScreenEdgeGlowActuator {
 
         guard !windows.isEmpty else { return false }
 
-        let deadline = Date().addingTimeInterval(duration + 0.08)
+        let maxDuration = options.hold ? 180.0 : (duration + 0.08)
+        let deadline = Date().addingTimeInterval(maxDuration)
         while Date() < deadline && !CancelFlag.shared.isCancelled {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
+        }
+
+        if options.hold {
+            let fadeStart = Date()
+            let fadeDuration = 0.28
+            while true {
+                let elapsed = Date().timeIntervalSince(fadeStart)
+                let alpha = max(0.0, 1.0 - elapsed / fadeDuration)
+                for window in windows { window.alphaValue = alpha }
+                if elapsed >= fadeDuration { break }
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
+            }
         }
 
         for window in windows {

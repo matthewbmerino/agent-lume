@@ -9,7 +9,7 @@ private func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
-private let version = "1.2.0"
+private let version = "1.2.1"
 
 /// Session id used by `agent-lume awake` leases.
 private func defaultSessionID() -> String {
@@ -67,6 +67,7 @@ case let .notify(options):
         colorsCSV: options.colors,
         durationMs: options.durationMs,
         detach: options.detach,
+        hold: options.hold,
         mode: options.mode ?? loaded.config.resolvedMode,
         sourceAgent: options.source,
         display: options.display ?? loaded.config.resolvedDisplay,
@@ -81,7 +82,8 @@ case let .notify(options):
         exit(0)
     }
 
-    if let reason = DelegationFilter.suppressionReason(
+    if !request.hold,
+       let reason = DelegationFilter.suppressionReason(
         mode: request.mode,
         preset: request.agent,
         sourceAgent: request.sourceAgent

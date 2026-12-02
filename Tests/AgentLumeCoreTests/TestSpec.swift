@@ -1558,6 +1558,20 @@ public enum TestSpec {
                 t.expect(false, "--revisit did not parse")
             }
 
+            if case let .notify(held)? = try? CLIParser.parse(["notify", "--agent", "error", "--hold", "--no-revisit"]) {
+                t.expect(held.hold, "--hold parsed")
+                t.equal(held.revisit, false, "--hold combines with --no-revisit")
+            } else {
+                t.expect(false, "--hold did not parse")
+            }
+
+            let flag = CancelFlag()
+            t.expect(!flag.isCancelled && !flag.isApproved, "fresh flag is neither cancelled nor approved")
+            flag.requestApprove()
+            t.expect(flag.isCancelled && flag.isApproved, "requestApprove marks both cancelled and approved")
+            flag.reset()
+            t.expect(!flag.isCancelled && !flag.isApproved, "reset clears approval state")
+
             if case let .notify(bare)? = try? CLIParser.parse(["notify", "--agent", "hermes"]) {
                 t.isNil(bare.display, "display unset by default")
                 t.isNil(bare.revisit, "revisit unset by default")

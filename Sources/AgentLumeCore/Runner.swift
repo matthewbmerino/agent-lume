@@ -13,6 +13,7 @@ public struct NotifyOptions: Equatable {
     public var colors: String?
     public var durationMs: Int?
     public var detach: Bool = false
+    public var hold: Bool = false
     public var dryRun: Bool = false
     /// nil keeps the configured mode.
     public var mode: NotificationMode?
@@ -146,6 +147,7 @@ public enum CLIParser {
       --revisit-idle <sec> Idle time before "away" (0 = only when locked or asleep);
                            not valid together with --no-revisit
       --detach             Re-exec in the background and return immediately
+      --hold               Keep breathing gently until SIGTERM/SIGINT (capped at 180s)
       --dry-run            Print the resolved plan, draw nothing
 
     REVISIT
@@ -266,6 +268,9 @@ public enum CLIParser {
                 options.revisitIdleSeconds = seconds
             case "--detach":
                 options.detach = true
+                index += 1
+            case "--hold":
+                options.hold = true
                 index += 1
             case "--dry-run", "--dryrun":
                 options.dryRun = true
@@ -568,12 +573,16 @@ public enum Detacher {
 // MARK: - Signals
 
 private func agentPulseSignalHandler(_ signalNumber: Int32) {
-    CancelFlag.shared.request()
+    if signalNumber == SIGUSR1 {
+        CancelFlag.shared.requestApprove()
+    } else {
+        CancelFlag.shared.request()
+    }
 }
 
 public enum SignalTrap {
     public static func install() {
-        for sig in [SIGINT, SIGTERM, SIGHUP] {
+        for sig in [SIGINT, SIGTERM, SIGHUP, SIGUSR1] {
             signal(sig, agentPulseSignalHandler)
         }
     }
@@ -644,7 +653,8 @@ public struct Runner {
         SignalTrap.install()
         guard !CancelFlag.shared.isCancelled else { return 0 }
 
-        if let reason = DelegationFilter.suppressionReason(
+        if !request.hold,
+           let reason = DelegationFilter.suppressionReason(
             mode: request.mode,
             preset: request.agent,
             sourceAgent: request.sourceAgent,
@@ -712,7 +722,8 @@ public struct Runner {
                 colorHex: request.colorHex,
                 colors: request.colors,
                 durationMs: request.durationMs,
-                display: request.display
+                display: request.display,
+                hold: request.hold
             )
         )
         if !drew { PulseLog.debug("aura: skipped") }

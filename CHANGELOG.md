@@ -3,6 +3,18 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [1.2.1]
+
+### Added
+
+- **Persistent `--hold` glow (`agent-lume notify --hold`).** Keeps the 120 Hz Metal
+  edge aura gently breathing until signalled: `SIGTERM`/`SIGINT` smoothly dissolves
+  the current color over 280 ms, while `SIGUSR1` fluidly morphs the running shader
+  into a bright greenlight approval sweep before dissolving out—designed for
+  live biometric confirmation pairings such as `agent-enclave`.
+- `--hold` notifications always break through `calm` mode so interactive confirmation
+  sheets are never silenced.
+
 ## [1.2.0]
 
 ### Added
