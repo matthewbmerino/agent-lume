@@ -12,18 +12,44 @@ Native Swift. No dependencies, no network, no telemetry.
 
 macOS 13 or later, Apple Silicon.
 
-```bash
-curl -fsSL https://github.com/matthewbmerino/agent-lume/releases/latest/download/agent-lume-macos-arm64.tar.gz | tar xz -C /tmp
-install -m 755 /tmp/agent-lume ~/.local/bin/agent-lume
-```
-
-Or build from source:
+**Homebrew** (recommended):
 
 ```bash
-git clone https://github.com/matthewbmerino/agent-lume.git
-cd agent-lume
-./scripts/install.sh --from-source
+brew install matthewbmerino/tap/agent-lume
 ```
+
+**One-line installer** (verifies the SHA-256 checksum):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/matthewbmerino/agent-lume/main/scripts/install.sh | bash -s -- --yes
+```
+
+**Or just ask your agent:**
+
+> Install agent-lume from https://github.com/matthewbmerino/agent-lume and run `agent-lume setup --yes`
+
+Build from source instead: `git clone https://github.com/matthewbmerino/agent-lume.git && cd agent-lume && ./scripts/install.sh --from-source`
+
+## Setup
+
+```bash
+agent-lume setup           # auto-detects Claude Code, Antigravity, Codex & Hermes
+agent-lume setup --remove  # cleanly remove hooks anytime
+```
+
+`setup` merges into each agent's own config, leaves existing hooks alone, and backs the file up to `.bak-agent-lume` before touching it. Add `--dry-run` to see the plan without writing, or name agents explicitly: `agent-lume setup claude codex`.
+
+Prefer to wire the hooks yourself? Each file in [`hooks/`](hooks) is safe to merge by hand:
+
+**Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `.agents/hooks.json`.
+
+**Claude Code**: merge [`hooks/claude-code-hooks.json`](hooks/claude-code-hooks.json) into `~/.claude/settings.json`.
+
+**Codex**: merge [`hooks/codex-hooks.toml`](hooks/codex-hooks.toml) into `~/.codex/config.toml`.
+
+**Hermes**: merge [`hooks/hermes-hooks.yaml`](hooks/hermes-hooks.yaml) into `~/.hermes/config.yaml`.
+
+Each hook calls `--detach`, prints `{}` to stdout and exits 0, so it never holds up the agent.
 
 ## Use
 
@@ -55,18 +81,6 @@ Custom palette and duration:
 agent-lume notify --agent custom --colors '#FF9F0A,#FFD60A' --duration 2600
 ```
 
-## Hooks
-
-Each hook calls `--detach`, prints `{}` to stdout and exits 0, so it never holds up the agent.
-
-**Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `.agents/hooks.json`.
-
-**Claude Code**: merge [`hooks/claude-code-hooks.json`](hooks/claude-code-hooks.json) into `~/.claude/settings.json`.
-
-**Codex**: merge [`hooks/codex-hooks.toml`](hooks/codex-hooks.toml) into `~/.codex/config.toml`.
-
-**Hermes**: merge [`hooks/hermes-hooks.yaml`](hooks/hermes-hooks.yaml) into `~/.hermes/config.yaml`.
-
 ## How it works
 
 A borderless, click-through window on each display holds a full-screen `CAMetalLayer`. A fragment shader finds the rounded screen edge, samples the palette around the perimeter and paints a moving ribbon with a rim light. It runs at the display's refresh rate, up to 120 Hz on ProMotion. If Metal is unavailable, the same palette is drawn with CoreAnimation instead. The window never takes focus and closes itself.
@@ -75,7 +89,7 @@ A borderless, click-through window on each display holds a full-screen `CAMetalL
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 26 cases, 301 assertions
+./scripts/test.sh              # 40 cases, 513 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 

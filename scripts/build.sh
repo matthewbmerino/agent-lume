@@ -26,6 +26,7 @@ CORE_SOURCES=(
   "$ROOT/Sources/AgentLumeCore/EdgeAura.swift"
   "$ROOT/Sources/AgentLumeCore/MetalAura.swift"
   "$ROOT/Sources/AgentLumeCore/HookPayload.swift"
+  "$ROOT/Sources/AgentLumeCore/Setup.swift"
   "$ROOT/Sources/AgentLumeCore/Runner.swift"
 )
 APP_SOURCES=("$ROOT/Sources/agent-lume/main.swift")

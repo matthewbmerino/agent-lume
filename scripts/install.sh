@@ -70,6 +70,9 @@ fi
 
 mkdir -p "$PREFIX"
 install -m 0755 "$BUILT" "$TARGET"
+# curl downloads arrive quarantined with the Gatekeeper attribute; the binary
+# is unsigned, so clear it before the first launch asks about it.
+xattr -d com.apple.quarantine "$TARGET" 2>/dev/null || true
 echo "installed $TARGET"
 "$TARGET" version
 
@@ -77,3 +80,7 @@ case ":$PATH:" in
   *":$PREFIX:"*) ;;
   *) echo "note: $PREFIX is not on your PATH. Add it, or call $TARGET directly." ;;
 esac
+
+printf '\nNext:\n'
+printf '  agent-lume setup       # auto-configure hooks for your installed agents\n'
+printf '  agent-lume showcase    # preview the brand auras\n'

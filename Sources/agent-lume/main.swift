@@ -1,4 +1,6 @@
 import Foundation
+import Darwin
+import AppKit
 import AgentLumeCore
 
 private func fail(_ message: String, code: Int32 = 2) -> Never {
@@ -7,7 +9,7 @@ private func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
-private let version = "1.0.0"
+private let version = "1.1.0"
 
 // Parse first so even --help/--dry-run paths are cheap and side-effect free.
 let rawArguments = Array(CommandLine.arguments.dropFirst())
@@ -82,6 +84,98 @@ case let .showcase(options):
         if !CancelFlag.shared.isCancelled {
             usleep(300_000)
         }
+    }
+    exit(0)
+
+case let .setup(options):
+    let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    let binary = SetupManager.resolveBinaryPath(
+        override: options.binary,
+        homeDir: home,
+        executablePath: Detacher.executablePath()
+    )
+    let manager = SetupManager(homeDir: home, binaryPath: binary, dryRun: options.dryRun)
+    let installed = manager.detectedAgents()
+
+    var targets = options.agents
+    if targets.isEmpty { targets = installed }
+
+    if targets.isEmpty {
+        let looked = SetupAgent.allCases.map { "\($0.rawValue) (~/\($0.detectionPath))" }
+        print("agent-lume setup")
+        print("")
+        print("  No supported agents found in \(home.path).")
+        print("  Looks for: \(looked.joined(separator: ", "))")
+        print("")
+        print("  Run `agent-lume setup <claude|antigravity|codex|hermes>` to configure one anyway.")
+        exit(1)
+    }
+
+    print(options.remove ? "agent-lume setup — removing agent-lume hooks" : "agent-lume setup")
+    print("")
+    for agent in targets {
+        let mark = installed.contains(agent) ? "detected" : "not detected"
+        print("  \(agent.rawValue.padding(toLength: 12, withPad: " ", startingAt: 0))\(agent.displayName) — \(mark)")
+        if agent == .hermes, installed.contains(agent) {
+            let profiles = manager.hermesHomes().dropFirst().map { $0.label }
+            if !profiles.isEmpty {
+                print("  \(String(repeating: " ", count: 12))profiles: \(profiles.joined(separator: ", "))")
+            }
+        }
+    }
+    print("")
+    print("  binary    \(binary)")
+    if let config = targets.first?.configPath {
+        print("  config    ~/\(config)\(targets.count > 1 ? " (+\(targets.count - 1) more)" : "")")
+    }
+    if options.dryRun {
+        print("  dry run   nothing will be written")
+    }
+
+    if !options.dryRun && !options.assumeYes {
+        guard isatty(STDIN_FILENO) == 1 else {
+            fflush(stdout)
+            FileHandle.standardError.write(Data("agent-lume: non-interactive shell — re-run with --yes to apply\n".utf8))
+            exit(1)
+        }
+        print("")
+        print(options.remove ? "  Remove these hooks? [Y/n] " : "  Configure these hooks? [Y/n] ", terminator: "")
+        fflush(stdout)
+        guard SetupPrompt.confirmed(readLine()) else {
+            print("")
+            print("  nothing changed")
+            exit(0)
+        }
+    }
+
+    print("")
+    let outcomes = options.remove ? manager.remove(agents: targets) : manager.install(agents: targets)
+    for outcome in outcomes {
+        for change in outcome.changes {
+            print(SetupFormat.changeLine(agent: outcome.agent, change: change, homeDir: home))
+        }
+    }
+
+    let configured = outcomes.filter { $0.isConfigured }.map { $0.agent }
+    print("")
+    if options.remove {
+        print(options.dryRun ? "  dry run — would remove agent-lume hooks" : "  done — agent-lume hooks removed")
+    } else if configured.isEmpty {
+        print("  nothing to configure")
+    } else {
+        let names = configured.map { $0.rawValue }.joined(separator: ", ")
+        if options.dryRun {
+            print("  dry run — would wire up \(names)")
+        } else {
+            print("  done — \(names) \(configured.count == 1 ? "is" : "are") wired up")
+        }
+    }
+
+    if !options.remove && !options.dryRun && !options.noPreview,
+       let first = configured.first,
+       !NSScreen.screens.isEmpty,
+       !Detacher.isAlreadyDetached() {
+        _ = Detacher.respawn(arguments: ["notify", "--agent", first.rawValue, "--detach"])
     }
     exit(0)
 

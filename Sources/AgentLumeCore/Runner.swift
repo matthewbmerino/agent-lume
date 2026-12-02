@@ -24,11 +24,23 @@ public struct ShowcaseOptions: Equatable {
     public init() {}
 }
 
+public struct SetupOptions: Equatable {
+    /// Empty means auto-detect every installed agent.
+    public var agents: [SetupAgent] = []
+    public var assumeYes: Bool = false
+    public var dryRun: Bool = false
+    public var remove: Bool = false
+    public var noPreview: Bool = false
+    public var binary: String?
+    public init() {}
+}
+
 public enum CLICommand: Equatable {
     case help
     case version
     case notify(NotifyOptions)
     case showcase(ShowcaseOptions)
+    case setup(SetupOptions)
     case hook(HookCLIKind, dryRun: Bool)
     case configShow(path: String?)
     case configInit(path: String?, overwrite: Bool)
@@ -39,6 +51,7 @@ public enum CLIError: Error, Equatable, CustomStringConvertible {
     case unknownFlag(String)
     case missingValue(String)
     case invalidValue(flag: String, value: String)
+    case unknownAgent(String)
 
     public var description: String {
         switch self {
@@ -46,6 +59,7 @@ public enum CLIError: Error, Equatable, CustomStringConvertible {
         case let .unknownFlag(f): return "unknown option '\(f)'"
         case let .missingValue(f): return "option '\(f)' requires a value"
         case let .invalidValue(flag, value): return "invalid value '\(value)' for \(flag)"
+        case let .unknownAgent(a): return "unknown agent '\(a)' (expected \(SetupAgent.names))"
         }
     }
 }
@@ -57,6 +71,7 @@ public enum CLIParser {
     USAGE
       agent-lume notify --agent <antigravity|hermes|claude|codex|grok|gemini|approval|error|custom> [options]
       agent-lume showcase [--agent <name>] [--colors <csv>]
+      agent-lume setup [claude|antigravity|codex|hermes ...] [options]
       agent-lume hook-agy [--dry-run]
       agent-lume hook-hermes [--dry-run]
       agent-lume config <init|show> [--path <file>] [--force]
@@ -79,6 +94,18 @@ public enum CLIParser {
       --duration <ms>      Aura length in milliseconds (300-15000, default 2200)
       --detach             Re-exec in the background and return immediately
       --dry-run            Print the resolved plan, draw nothing
+
+    SETUP OPTIONS
+      <agent>              claude, antigravity, codex, hermes (aliases accepted)
+      --yes, -y            Apply without asking
+      --dry-run            Show what would change, write nothing
+      --remove             Remove agent-lume hooks again
+      --binary <path>      Hook command to write (default: this executable)
+      --no-preview         Skip the celebratory aura
+    SETUP EXAMPLES
+      agent-lume setup
+      agent-lume setup claude codex --yes
+      agent-lume setup --remove
 
     EXAMPLES
       agent-lume showcase
@@ -104,6 +131,8 @@ public enum CLIParser {
             return .notify(try parseNotify(args))
         case "showcase":
             return .showcase(try parseShowcase(args))
+        case "setup":
+            return .setup(try parseSetup(args))
         case "hook-agy":
             return .hook(.agy, dryRun: try parseHookFlags(args))
         case "hook-hermes":
@@ -158,6 +187,38 @@ public enum CLIParser {
             default:
                 if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
                 throw CLIError.unknownCommand(flag)
+            }
+        }
+        return options
+    }
+
+    private static func parseSetup(_ args: [String]) throws -> SetupOptions {
+        var options = SetupOptions()
+        var index = 0
+        while index < args.count {
+            let flag = args[index]
+            switch flag {
+            case "--yes", "-y":
+                options.assumeYes = true
+                index += 1
+            case "--dry-run", "--dryrun":
+                options.dryRun = true
+                index += 1
+            case "--remove", "--uninstall":
+                options.remove = true
+                index += 1
+            case "--no-preview":
+                options.noPreview = true
+                index += 1
+            case "--binary", "--path":
+                options.binary = try value(args, &index, flag: flag)
+            default:
+                if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
+                guard let agent = SetupAgent.resolve(flag) else {
+                    throw CLIError.unknownAgent(flag)
+                }
+                if !options.agents.contains(agent) { options.agents.append(agent) }
+                index += 1
             }
         }
         return options

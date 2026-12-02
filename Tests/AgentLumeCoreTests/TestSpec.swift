@@ -534,5 +534,620 @@ public enum TestSpec {
                 t.expect(false, "showcase --colors parse failed")
             }
         },
+
+        // MARK: - setup: detection
+
+        TestCase("setupAgentDetection") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume", dryRun: true)
+
+            t.equal(manager.detectedAgents(), [], "empty home detects nothing")
+            t.equal(manager.hermesHomes().count, 0, "no Hermes homes without ~/.hermes")
+
+            makeDirectory(".claude", in: home)
+            makeDirectory(".gemini/config", in: home)
+            makeDirectory(".codex", in: home)
+            writeHome(".hermes/config.yaml", "model: hermes\n", in: home)
+            writeHome(".hermes/profiles/alpha/config.yaml", "model: alpha\n", in: home)
+            writeHome(".hermes/profiles/beta/config.yaml", "model: beta\n", in: home)
+            makeDirectory(".hermes/profiles/scratch", in: home)
+            writeHome(".hermes/profiles/.hidden/config.yaml", "model: hidden\n", in: home)
+
+            t.equal(manager.detectedAgents(), [.claude, .antigravity, .codex, .hermes], "all four agents detected")
+            t.equal(manager.hermesHomes().map { $0.label }, ["default", "alpha", "beta"], "profiles with config.yaml only")
+
+            t.equal(SetupAgent.resolve("agy"), .antigravity, "agy alias")
+            t.equal(SetupAgent.resolve(" AGY "), .antigravity, "alias trimmed and lowercased")
+            t.equal(SetupAgent.resolve("chatgpt"), .codex, "chatgpt alias")
+            t.equal(SetupAgent.resolve("openai"), .codex, "openai alias")
+            t.equal(SetupAgent.resolve("claude-code"), .claude, "claude-code alias")
+            t.equal(SetupAgent.resolve("anthropic"), .claude, "anthropic alias")
+            t.equal(SetupAgent.resolve("Hermes"), .hermes, "canonical name resolves")
+            t.isNil(SetupAgent.resolve("frobnicate"), "unknown agent is nil")
+            t.equal(SetupAgent.allCases.count, 4, "four supported agents")
+            t.equal(SetupAgent.names, "claude, antigravity, codex, hermes", "names list")
+        },
+
+        TestCase("setupBinaryPathResolution") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+
+            t.expect(
+                SetupManager.resolveBinaryPath(override: "/opt/bin/agent-lume", homeDir: home, executablePath: "/usr/x").hasSuffix("/opt/bin/agent-lume"),
+                "override wins"
+            )
+            t.expect(
+                SetupManager.resolveBinaryPath(homeDir: home, executablePath: "/usr/local/bin/agent-lume").hasSuffix("/usr/local/bin/agent-lume"),
+                "running executable is used"
+            )
+            t.equal(
+                SetupManager.resolveBinaryPath(homeDir: home).hasSuffix("/.local/bin/agent-lume"),
+                true,
+                "falls back to ~/.local/bin"
+            )
+            t.equal(SetupFormat.shorten(home.appendingPathComponent(".claude/settings.json").path, homeDir: home), "~/.claude/settings.json", "home shortened")
+            t.equal(SetupFormat.shorten("/var/log/other", homeDir: home), "/var/log/other", "outside home untouched")
+        },
+
+        // MARK: - setup: Claude Code
+
+        TestCase("setupClaudeMerge") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            let original = """
+            {
+              "model": "opus",
+              "permissions": { "allow": ["Bash"] },
+              "hooks": {
+                "Stop": [
+                  { "hooks": [ { "type": "command", "command": "echo done", "timeout": 3 } ] }
+                ]
+              }
+            }
+            """
+            writeHome(".claude/settings.json", original, in: home)
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume")
+
+            let outcome = manager.install(agent: .claude)
+            t.expect(outcome.detected, "claude detected")
+            t.equal(outcome.changes.count, 1, "one config file")
+            t.equal(outcome.changes.first?.status, .updated, "settings.json updated")
+            t.expect(existsHome(".claude/settings.json.bak-agent-lume", in: home), "backup written")
+            t.equal(readHome(".claude/settings.json.bak-agent-lume", in: home), original, "backup is the untouched original")
+
+            guard let text = readHome(".claude/settings.json", in: home), let root = jsonObject(text) else {
+                t.expect(false, "settings.json unreadable")
+                return
+            }
+            t.equal(root["model"] as? String, "opus", "model preserved")
+            t.equal((root["permissions"] as? [String: Any])?["allow"] as? [String], ["Bash"], "permissions preserved")
+
+            let hooks = root["hooks"] as? [String: Any]
+            let stop = commands(hooks?["Stop"])
+            t.expect(stop.contains("echo done"), "existing Stop hook kept")
+            t.expect(stop.contains("/opt/agent-lume notify --agent claude --detach"), "claude Stop hook added")
+
+            let notification = hooks?["Notification"] as? [Any]
+            t.equal(notification?.count, 1, "one Notification group")
+            let group = notification?.first as? [String: Any]
+            t.equal(group?["matcher"] as? String, "permission_prompt|elicitation_dialog", "notification matcher")
+            t.equal(commands(group?["hooks"]), ["/opt/agent-lume notify --agent approval --detach"], "approval hook")
+
+            t.equal(manager.install(agent: .claude).changes.first?.status, .unchanged, "re-run is idempotent")
+
+            let moved = SetupManager(homeDir: home, binaryPath: "/usr/local/bin/agent-lume")
+            t.equal(moved.install(agent: .claude).changes.first?.status, .updated, "path change rewrites")
+            guard let updatedText = readHome(".claude/settings.json", in: home), let updated = jsonObject(updatedText) else {
+                t.expect(false, "updated settings.json unreadable")
+                return
+            }
+            let all = commands(updated)
+            t.expect(!all.contains { $0.contains("/opt/agent-lume") }, "stale path gone")
+            t.equal(all.filter { $0.contains("agent-lume") }.count, 2, "still exactly two hooks")
+            t.expect(all.contains("/usr/local/bin/agent-lume notify --agent claude --detach"), "Stop path refreshed")
+            t.expect(all.contains("/usr/local/bin/agent-lume notify --agent approval --detach"), "Notification path refreshed")
+
+            t.equal(moved.remove(agent: .claude).changes.first?.status, .updated, "remove rewrites")
+            guard let strippedText = readHome(".claude/settings.json", in: home), let stripped = jsonObject(strippedText) else {
+                t.expect(false, "stripped settings.json unreadable")
+                return
+            }
+            t.equal(commands(stripped).filter { $0.contains("agent-lume") }.count, 0, "all agent-lume hooks stripped")
+            t.expect(commands(stripped).contains("echo done"), "user hook survives")
+            t.equal(stripped["model"] as? String, "opus", "settings survive removal")
+            t.expect((stripped["hooks"] as? [String: Any])?["Notification"] == nil, "empty Notification array dropped")
+            t.equal(moved.remove(agent: .claude).changes.first?.status, .unchanged, "second remove is a no-op")
+
+            let fresh = ClaudeSettingsEditor.apply(text: nil, binaryPath: "/opt/agent-lume")
+            t.expect(fresh.changed, "fresh settings.json created")
+            t.expect(fresh.text.contains("\"hooks\""), "fresh file has hooks")
+            t.expect(!ClaudeSettingsEditor.apply(text: fresh.text, binaryPath: "/opt/agent-lume").changed, "fresh file is a fixed point")
+            t.expect(!ClaudeSettingsEditor.remove(text: nil).changed, "removing from nothing is a no-op")
+        },
+
+        TestCase("setupClaudeKeepsForeignShapes") { t in
+            let broken = ClaudeSettingsEditor.apply(text: "{ nope", binaryPath: "/opt/agent-lume")
+            t.expect(!broken.changed, "invalid JSON untouched")
+            t.isNotNil(broken.skipReason, "invalid JSON explains the skip")
+
+            let scalarHooks = ClaudeSettingsEditor.apply(text: #"{"hooks": "nope"}"#, binaryPath: "/opt/agent-lume")
+            t.expect(!scalarHooks.changed, "scalar hooks untouched")
+            t.isNotNil(scalarHooks.skipReason, "scalar hooks explains the skip")
+
+            let foreign = """
+            {
+              "hooks": {
+                "Notification": [
+                  { "matcher": "something_else", "hooks": [ { "type": "command", "command": "echo keep", "timeout": 2 } ] }
+                ]
+              }
+            }
+            """
+            let merged = ClaudeSettingsEditor.apply(text: foreign, binaryPath: "/opt/agent-lume")
+            t.expect(merged.changed, "matcher group added")
+            guard let root = jsonObject(merged.text) else { t.expect(false, "merged hooks unreadable"); return }
+            let notification = (root["hooks"] as? [String: Any])?["Notification"] as? [Any]
+            t.equal(notification?.count, 2, "foreign Notification group preserved")
+            t.equal(notification?.first.flatMap { ($0 as? [String: Any])?["matcher"] as? String }, "something_else", "foreign matcher intact")
+            t.equal(commands(notification?.first), ["echo keep"], "foreign command intact")
+        },
+
+        // MARK: - setup: Antigravity
+
+        TestCase("setupAntigravityHooks") { t in
+            let existing = """
+            {
+              "other-tool": { "Stop": [ { "type": "command", "command": "echo hi", "timeout": 1 } ] },
+              "settings": { "enabled": true }
+            }
+            """
+            let applied = AntigravityHooksEditor.apply(text: existing, binaryPath: "/opt/agent-lume")
+            t.expect(applied.changed, "agent-lume key added")
+            guard let root = jsonObject(applied.text) else { t.expect(false, "hooks.json unreadable"); return }
+            t.expect(root["other-tool"] != nil, "other hook keys untouched")
+            t.equal((root["settings"] as? [String: Any])?["enabled"] as? Bool, true, "settings untouched")
+            let entry = ((root["agent-lume"] as? [String: Any])?["Stop"] as? [[String: Any]])?.first
+            t.equal(entry?["type"] as? String, "command", "entry type")
+            t.equal(entry?["command"] as? String, "/opt/agent-lume hook-agy", "entry command")
+            t.equal(entry?["timeout"] as? Int, 5, "entry timeout")
+
+            t.expect(!AntigravityHooksEditor.apply(text: applied.text, binaryPath: "/opt/agent-lume").changed, "idempotent")
+
+            let moved = AntigravityHooksEditor.apply(text: applied.text, binaryPath: "/usr/local/bin/agent-lume")
+            t.expect(moved.changed, "path updated")
+            t.expect(moved.text.contains("/usr/local/bin/agent-lume hook-agy"), "new path written")
+            t.expect(!moved.text.contains("/opt/agent-lume"), "old path gone")
+
+            let removed = AntigravityHooksEditor.remove(text: moved.text)
+            t.expect(removed.changed, "agent-lume key removed")
+            guard let stripped = jsonObject(removed.text) else { t.expect(false, "stripped hooks.json unreadable"); return }
+            t.expect(stripped["agent-lume"] == nil, "agent-lume gone")
+            t.expect(stripped["other-tool"] != nil, "other tool kept")
+            t.expect(!AntigravityHooksEditor.remove(text: removed.text).changed, "second remove is a no-op")
+
+            let created = AntigravityHooksEditor.apply(text: nil, binaryPath: "/opt/agent-lume")
+            t.expect(created.changed, "fresh file created")
+            t.expect(created.text.contains("\"agent-lume\""), "fresh file names the key")
+
+            let broken = AntigravityHooksEditor.apply(text: "{ nope", binaryPath: "/opt/agent-lume")
+            t.expect(!broken.changed, "invalid JSON untouched")
+            t.isNotNil(broken.skipReason, "invalid JSON explains the skip")
+        },
+
+        // MARK: - setup: Codex
+
+        TestCase("setupCodexTOML") { t in
+            let original = """
+            # my config
+            model = "gpt-5"
+            approval_policy = "never"
+
+            [model]
+            effort = "high"
+            """
+            let applied = CodexConfigEditor.apply(text: original, binaryPath: "/opt/agent-lume")
+            t.expect(applied.changed, "notify inserted")
+            t.expect(applied.text.contains("notify = ["), "notify array")
+            t.expect(applied.text.contains("--agent codex"), "codex notify command")
+            t.expect(applied.text.contains("# my config"), "comment preserved")
+            t.expect(applied.text.contains("approval_policy = \"never\""), "other keys preserved")
+
+            if let notify = applied.text.range(of: "notify ="), let table = applied.text.range(of: "[model]") {
+                t.expect(notify.lowerBound < table.lowerBound, "notify precedes the first table header")
+            } else {
+                t.expect(false, "notify or table marker missing")
+            }
+            t.equal(applied.text.components(separatedBy: "\n").filter { $0.hasPrefix("notify =") }.count, 1, "single notify line")
+
+            t.expect(!CodexConfigEditor.apply(text: applied.text, binaryPath: "/opt/agent-lume").changed, "idempotent")
+
+            let moved = CodexConfigEditor.apply(text: applied.text, binaryPath: "/usr/local/bin/agent-lume")
+            t.expect(moved.changed, "path update rewrites")
+            t.expect(moved.text.contains("/usr/local/bin/agent-lume"), "new path present")
+            t.expect(!moved.text.contains("/opt/agent-lume"), "old path gone")
+            t.equal(moved.text.components(separatedBy: "\n").filter { $0.hasPrefix("notify =") }.count, 1, "still one notify line")
+
+            let removal = CodexConfigEditor.remove(text: moved.text)
+            t.expect(removal.changed, "notify removed")
+            t.expect(!removal.text.contains("notify"), "no notify left")
+            t.expect(removal.text.contains("[model]"), "table preserved")
+            t.expect(!CodexConfigEditor.remove(text: removal.text).changed, "second remove is a no-op")
+
+            let fresh = CodexConfigEditor.apply(text: nil, binaryPath: "/opt/agent-lume")
+            t.expect(fresh.changed, "missing file created")
+            t.equal(fresh.text.components(separatedBy: "\n").filter { !$0.isEmpty }.count, 1, "created file is just notify")
+        },
+
+        TestCase("setupCodexKeepsForeignNotify") { t in
+            let unrelated = "notify = [\"say\", \"done\"]\n\n[model]\nx = 1\n"
+            let skipped = CodexConfigEditor.apply(text: unrelated, binaryPath: "/opt/agent-lume")
+            t.expect(!skipped.changed, "unrelated notify not clobbered")
+            t.expect(skipped.skipReason?.contains("notify") == true, "skip reason names the existing notify")
+            t.expect(!CodexConfigEditor.remove(text: unrelated).changed, "remove leaves foreign notify alone")
+
+            let multiline = """
+            notify = [
+              "/bin/sh",
+              "-c",
+              "exec \\"/old/agent-lume\\" notify --agent codex --detach",
+            ]
+
+            [model]
+            x = 1
+            """
+            let collapsed = CodexConfigEditor.apply(text: multiline, binaryPath: "/opt/agent-lume")
+            t.expect(collapsed.changed, "multiline notify rewritten")
+            t.equal(collapsed.text.components(separatedBy: "\n").filter { $0.hasPrefix("notify =") }.count, 1, "collapsed to one line")
+            t.expect(collapsed.text.contains("[model]"), "table kept")
+            t.expect(collapsed.text.contains("exec \\\"/opt/agent-lume\\\""), "quoted executable inside the shell script")
+
+            let noTable = CodexConfigEditor.apply(text: "model = \"gpt-5\"\n", binaryPath: "/opt/agent-lume")
+            t.expect(noTable.changed, "notify appended without tables")
+            t.expect(noTable.text.contains("notify = ["), "notify present")
+
+            let spaced = CodexConfigEditor.canonicalLine(binaryPath: "/opt/My Tools/agent-lume")
+            t.expect(spaced.contains("exec \\\"/opt/My Tools/agent-lume\\\""), "paths with spaces stay quoted")
+        },
+
+        // MARK: - setup: Hermes
+
+        TestCase("setupHermesConfigEditor") { t in
+            let bin = "/opt/agent-lume"
+
+            let empty = HermesConfigEditor.apply(text: nil, binaryPath: bin)
+            t.expect(empty.changed, "hooks block created")
+            t.expect(empty.text.contains("hooks:"), "hooks key written")
+            t.expect(empty.text.contains("  on_session_end:"), "session-end event written")
+            t.expect(empty.text.contains("- command: \"/opt/agent-lume hook-hermes\""), "command quoted")
+            t.expect(empty.text.contains("timeout: 5"), "timeout written")
+            t.expect(!HermesConfigEditor.apply(text: empty.text, binaryPath: bin).changed, "idempotent")
+
+            let withOther = """
+            model: hermes
+
+            hooks:
+              on_subagent_stop:
+                - command: "echo hi"
+            """
+            let merged = HermesConfigEditor.apply(text: withOther, binaryPath: bin)
+            t.expect(merged.changed, "added to an existing hooks block")
+            t.equal(merged.text.components(separatedBy: "\n").filter { $0 == "hooks:" }.count, 1, "never a second top-level hooks key")
+            t.expect(merged.text.contains("on_subagent_stop"), "other event preserved")
+            t.expect(merged.text.contains("echo hi"), "other command preserved")
+            t.expect(merged.text.contains("hook-hermes"), "our hook added")
+            t.expect(!HermesConfigEditor.apply(text: merged.text, binaryPath: bin).changed, "merged form is a fixed point")
+
+            let withSessionEnd = """
+            hooks:
+              on_session_end:
+                - command: "echo first"
+                  timeout: 3
+              other:
+                - command: "echo other"
+            """
+            let appended = HermesConfigEditor.apply(text: withSessionEnd, binaryPath: bin)
+            t.expect(appended.changed, "item appended to the existing list")
+            t.expect(appended.text.contains("echo first"), "existing session-end item kept")
+            t.expect(appended.text.contains("echo other"), "sibling event kept")
+            t.equal(appended.text.components(separatedBy: "\n").filter { $0.contains("- command:") }.count, 3, "three commands")
+            if let first = appended.text.range(of: "echo first"),
+               let ours = appended.text.range(of: "hook-hermes"),
+               let other = appended.text.range(of: "echo other") {
+                t.expect(first.lowerBound < ours.lowerBound && ours.lowerBound < other.lowerBound, "item lands inside on_session_end")
+            } else {
+                t.expect(false, "ordering markers missing")
+            }
+            t.expect(!HermesConfigEditor.apply(text: appended.text, binaryPath: bin).changed, "appended form is a fixed point")
+
+            let moved = HermesConfigEditor.apply(text: appended.text, binaryPath: "/usr/local/bin/agent-lume")
+            t.expect(moved.changed, "path updated in place")
+            t.expect(moved.text.contains("/usr/local/bin/agent-lume hook-hermes"), "new path present")
+            t.expect(!moved.text.contains("/opt/agent-lume"), "old path gone")
+            t.equal(moved.text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count, 1, "exactly one hook line")
+
+            let inline = HermesConfigEditor.apply(text: "hooks: {}\n", binaryPath: bin)
+            t.expect(!inline.changed, "inline hooks not rewritten")
+            t.isNotNil(inline.skipReason, "inline hooks explains the skip")
+        },
+
+        TestCase("setupHermesConfigRemoval") { t in
+            let installed = """
+            model: hermes
+
+            hooks:
+              on_session_end:
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
+            """
+            let stripped = HermesConfigEditor.remove(text: installed)
+            t.expect(stripped.changed, "hook removed")
+            t.expect(!stripped.text.contains("hook-hermes"), "command gone")
+            t.expect(!stripped.text.contains("on_session_end"), "empty event dropped")
+            t.expect(!stripped.text.contains("hooks:"), "empty hooks block dropped")
+            t.equal(stripped.text, "model: hermes\n", "file back to its pre-install shape")
+            t.expect(!HermesConfigEditor.remove(text: stripped.text).changed, "second remove is a no-op")
+
+            let withSibling = """
+            hooks:
+              on_session_end:
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
+              other:
+                - command: "echo other"
+            """
+            let kept = HermesConfigEditor.remove(text: withSibling)
+            t.expect(kept.changed, "hook removed")
+            t.expect(!kept.text.contains("on_session_end"), "empty event header dropped")
+            t.expect(kept.text.contains("hooks:"), "hooks block kept for the sibling")
+            t.expect(kept.text.contains("echo other"), "sibling preserved")
+
+            let unrelated = "hooks:\n  other:\n    - command: \"echo\"\n"
+            t.expect(!HermesConfigEditor.remove(text: unrelated).changed, "unrelated file untouched")
+        },
+
+        TestCase("setupHermesAllowlistEditor") { t in
+            let bin = "/opt/agent-lume"
+            let fresh = HermesAllowlistEditor.apply(text: nil, binaryPath: bin)
+            t.expect(fresh.changed, "allowlist created")
+            guard let created = jsonObject(fresh.text) else { t.expect(false, "allowlist unreadable"); return }
+            let entries = created["approvals"] as? [[String: Any]]
+            t.equal(entries?.count, 1, "one approval")
+            t.equal(entries?.first?["event"] as? String, "on_session_end", "approval event")
+            t.equal(entries?.first?["command"] as? String, "/opt/agent-lume hook-hermes", "approval command")
+
+            let existing = """
+            {
+              "version": 2,
+              "approvals": [
+                { "event": "on_session_end", "command": "/old/agent-lume hook-hermes" },
+                { "event": "on_tool_call", "command": "make deploy" }
+              ]
+            }
+            """
+            let merged = HermesAllowlistEditor.apply(text: existing, binaryPath: bin)
+            t.expect(merged.changed, "allowlist updated")
+            guard let root = jsonObject(merged.text) else { t.expect(false, "merged allowlist unreadable"); return }
+            t.equal(root["version"] as? Int, 2, "other keys preserved")
+            let approvals = root["approvals"] as? [[String: Any]] ?? []
+            t.equal(approvals.count, 2, "no duplicate approval")
+            t.equal(approvals.first?["command"] as? String, "/opt/agent-lume hook-hermes", "path refreshed")
+            t.equal(approvals.last?["command"] as? String, "make deploy", "unrelated approval kept")
+            t.expect(!HermesAllowlistEditor.apply(text: merged.text, binaryPath: bin).changed, "idempotent")
+
+            let removed = HermesAllowlistEditor.remove(text: merged.text)
+            t.expect(removed.changed, "approval removed")
+            guard let after = jsonObject(removed.text) else { t.expect(false, "stripped allowlist unreadable"); return }
+            let remaining = after["approvals"] as? [[String: Any]] ?? []
+            t.equal(remaining.count, 1, "only the unrelated approval remains")
+            t.equal(remaining.first?["command"] as? String, "make deploy", "unrelated approval survives")
+            t.expect(!HermesAllowlistEditor.remove(text: removed.text).changed, "second remove is a no-op")
+        },
+
+        TestCase("setupHermesProfiles") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            writeHome(".hermes/config.yaml", "model: hermes\n", in: home)
+            writeHome(".hermes/profiles/alpha/config.yaml", "model: alpha\n", in: home)
+            writeHome(".hermes/profiles/beta/config.yaml", "model: beta\n", in: home)
+            makeDirectory(".hermes/profiles/notes", in: home)
+
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume")
+            let outcome = manager.install(agent: .hermes)
+            t.expect(outcome.detected, "hermes detected")
+            t.equal(manager.hermesHomes().map { $0.label }, ["default", "alpha", "beta"], "profile discovery")
+            t.equal(outcome.changes.count, 6, "config + allowlist for default and two profiles")
+            t.expect(outcome.changes.allSatisfy { $0.status.isWrite }, "every file written")
+
+            for relative in [".hermes/config.yaml", ".hermes/profiles/alpha/config.yaml", ".hermes/profiles/beta/config.yaml"] {
+                let text = readHome(relative, in: home) ?? ""
+                t.expect(text.contains("hook-hermes"), "\(relative) wired")
+                t.expect(text.contains("model:"), "\(relative) keeps existing keys")
+                t.expect(existsHome(relative + ".bak-agent-lume", in: home), "\(relative) backed up")
+            }
+            t.equal(readHome(".hermes/config.yaml.bak-agent-lume", in: home), "model: hermes\n", "backup is byte-identical")
+            for relative in [".hermes/shell-hooks-allowlist.json", ".hermes/profiles/alpha/shell-hooks-allowlist.json"] {
+                let text = readHome(relative, in: home) ?? ""
+                t.expect(text.contains("hook-hermes"), "\(relative) approves the hook")
+            }
+
+            let again = manager.install(agent: .hermes)
+            t.expect(again.changes.allSatisfy { $0.status == .unchanged }, "hermes re-run is idempotent")
+            t.equal(readHome(".hermes/config.yaml.bak-agent-lume", in: home), "model: hermes\n", "re-run does not overwrite the backup")
+
+            let removal = manager.remove(agent: .hermes)
+            t.expect(removal.changes.allSatisfy { $0.status.isWrite }, "removal rewrites")
+            for relative in [".hermes/config.yaml", ".hermes/profiles/alpha/config.yaml", ".hermes/profiles/beta/config.yaml"] {
+                let text = readHome(relative, in: home) ?? ""
+                t.expect(!text.contains("hook-hermes"), "\(relative) cleaned")
+                t.expect(!text.contains("hooks:"), "\(relative) has no empty hooks block")
+            }
+        },
+
+        // MARK: - setup: dry run & manager safety
+
+        TestCase("setupDryRunIsReadOnly") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            let settings = "{\n  \"model\": \"opus\"\n}\n"
+            let codex = "model = \"gpt-5\"\n"
+            writeHome(".claude/settings.json", settings, in: home)
+            writeHome(".codex/config.toml", codex, in: home)
+            makeDirectory(".gemini/config", in: home)
+
+            let dry = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume", dryRun: true)
+            let outcomes = dry.install(agents: [.claude, .antigravity, .codex])
+            let statuses = outcomes.flatMap { $0.changes }.map { $0.status }
+
+            t.expect(statuses.contains(.updated), "dry run reports would-update")
+            t.expect(statuses.contains(.created), "dry run reports would-create")
+            t.equal(readHome(".claude/settings.json", in: home), settings, "dry run left settings.json untouched")
+            t.equal(readHome(".codex/config.toml", in: home), codex, "dry run left config.toml untouched")
+            t.expect(!existsHome(".claude/settings.json.bak-agent-lume", in: home), "no backup in dry run")
+            t.expect(!existsHome(".gemini/config/hooks.json", in: home), "dry run created nothing")
+            t.expect(!existsHome(".gemini/config/hooks.json.bak-agent-lume", in: home), "no stray backup")
+
+            let real = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume")
+            t.equal(real.install(agent: .claude).changes.first?.status, .updated, "real run updates")
+            t.equal(readHome(".claude/settings.json.bak-agent-lume", in: home), settings, "backup holds the original")
+
+            let configured = readHome(".claude/settings.json", in: home)
+            _ = dry.remove(agents: [.claude])
+            t.equal(readHome(".claude/settings.json", in: home), configured, "dry-run remove is read-only")
+
+            t.expect(existsHome(".claude/settings.json.bak-agent-lume", in: home), "remove keeps the backup")
+            _ = real.remove(agents: [.claude])
+            t.expect(existsHome(".claude/settings.json.bak-agent-lume", in: home), "cleanup never deletes a backup")
+        },
+
+        // MARK: - setup: CLI
+
+        TestCase("setupPromptNeverWritesOnEof") { t in
+            t.expect(!SetupPrompt.confirmed(nil), "EOF is a no")
+            t.expect(!SetupPrompt.confirmed("n"), "n is a no")
+            t.expect(!SetupPrompt.confirmed("N"), "N is a no")
+            t.expect(!SetupPrompt.confirmed("  no  "), "padded no is a no")
+            t.expect(SetupPrompt.confirmed(""), "bare Enter is a yes")
+            t.expect(SetupPrompt.confirmed("  "), "whitespace Enter is a yes")
+            t.expect(SetupPrompt.confirmed("y"), "y is a yes")
+        },
+
+        TestCase("cliParsingSetup") { t in
+            if case let .setup(bare)? = try? CLIParser.parse(["setup"]) {
+                t.equal(bare.agents, [], "bare setup auto-detects")
+                t.expect(!bare.assumeYes && !bare.dryRun && !bare.remove && !bare.noPreview, "flags default off")
+                t.isNil(bare.binary, "no binary override")
+            } else {
+                t.expect(false, "bare setup did not parse")
+            }
+
+            if case let .setup(named)? = try? CLIParser.parse(["setup", "claude", "codex"]) {
+                t.equal(named.agents, [.claude, .codex], "explicit agents")
+            } else {
+                t.expect(false, "named setup did not parse")
+            }
+
+            if case let .setup(aliased)? = try? CLIParser.parse(["setup", "agy", "chatgpt", "CLAUDE"]) {
+                t.equal(aliased.agents, [.antigravity, .codex, .claude], "aliases resolve, order preserved")
+            } else {
+                t.expect(false, "alias setup did not parse")
+            }
+
+            if case let .setup(deduped)? = try? CLIParser.parse(["setup", "claude", "claude-code", "anthropic"]) {
+                t.equal(deduped.agents, [.claude], "duplicates collapse")
+            } else {
+                t.expect(false, "dedupe setup did not parse")
+            }
+
+            if case let .setup(flagged)? = try? CLIParser.parse([
+                "setup", "hermes", "--yes", "--dry-run", "--remove", "--no-preview", "--binary", "/tmp/agent-lume",
+            ]) {
+                t.expect(flagged.assumeYes, "--yes")
+                t.expect(flagged.dryRun, "--dry-run")
+                t.expect(flagged.remove, "--remove")
+                t.expect(flagged.noPreview, "--no-preview")
+                t.equal(flagged.binary, "/tmp/agent-lume", "--binary value")
+            } else {
+                t.expect(false, "flagged setup did not parse")
+            }
+
+            if case let .setup(short)? = try? CLIParser.parse(["setup", "-y"]) {
+                t.expect(short.assumeYes, "-y")
+            } else {
+                t.expect(false, "-y did not parse")
+            }
+
+            t.throwsError({ _ = try CLIParser.parse(["setup", "frobnicate"]) }, "unknown agent rejected")
+            t.throwsError({ _ = try CLIParser.parse(["setup", "--wat"]) }, "unknown setup flag rejected")
+            t.throwsError({ _ = try CLIParser.parse(["setup", "--binary"]) }, "missing binary value rejected")
+
+            do {
+                _ = try CLIParser.parse(["setup", "frobnicate"])
+            } catch let error as CLIError {
+                t.expect(error.description.contains("claude"), "error lists valid agents")
+            } catch {
+                t.expect(false, "unexpected error type")
+            }
+
+            t.expect(CLIParser.usageText.contains("agent-lume setup"), "usage documents setup")
+            t.expect(CLIParser.usageText.contains("--remove"), "usage documents --remove")
+        },
     ]
+
+    // MARK: - Setup fixtures (hermetic: every path comes from a temp home)
+
+    private static func makeHome() -> URL {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agent-lume-setup-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    private static func cleanup(_ home: URL) {
+        try? FileManager.default.removeItem(at: home)
+    }
+
+    private static func makeDirectory(_ relative: String, in home: URL) {
+        try? FileManager.default.createDirectory(
+            at: home.appendingPathComponent(relative),
+            withIntermediateDirectories: true
+        )
+    }
+
+    private static func writeHome(_ relative: String, _ text: String, in home: URL) {
+        let url = home.appendingPathComponent(relative)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    private static func readHome(_ relative: String, in home: URL) -> String? {
+        try? String(contentsOf: home.appendingPathComponent(relative), encoding: .utf8)
+    }
+
+    private static func existsHome(_ relative: String, in home: URL) -> Bool {
+        FileManager.default.fileExists(atPath: home.appendingPathComponent(relative).path)
+    }
+
+    private static func jsonObject(_ text: String) -> [String: Any]? {
+        guard let data = text.data(using: .utf8),
+              let any = try? JSONSerialization.jsonObject(with: data) else { return nil }
+        return any as? [String: Any]
+    }
+
+    /// Every "command" string anywhere in a JSON tree.
+    private static func commands(_ value: Any?) -> [String] {
+        guard let value else { return [] }
+        if let dict = value as? [String: Any] {
+            var found: [String] = []
+            if let command = dict["command"] as? String { found.append(command) }
+            for (key, nested) in dict where key != "command" {
+                found.append(contentsOf: commands(nested))
+            }
+            return found
+        }
+        if let array = value as? [Any] {
+            return array.flatMap { commands($0) }
+        }
+        return []
+    }
 }
