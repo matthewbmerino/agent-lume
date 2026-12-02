@@ -1,0 +1,4 @@
+# Merge into ~/.codex/config.toml.
+# Codex appends its JSON payload to the argv; the shell absorbs it.
+
+notify = ["/bin/sh", "-c", "exec \"$HOME/.local/bin/agent-lume\" notify --agent codex --detach"]

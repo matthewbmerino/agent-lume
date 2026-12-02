@@ -1,0 +1,29 @@
+# Build products
+.build/
+.swiftpm/
+dist/
+*.o
+*.a
+*.swiftmodule
+*.swiftdoc
+*.swiftsourceinfo
+*.abi.json
+*.dSYM/
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Editors
+.vscode/
+.idea/
+xcuserdata/
+*.xcuserstate
+
+# Local overrides
+*.local.json
+
+# Python tooling
+__pycache__/
+*.pyc

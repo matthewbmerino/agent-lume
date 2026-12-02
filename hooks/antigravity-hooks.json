@@ -1,0 +1,11 @@
+{
+  "agent-lume": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.local/bin/agent-lume hook-agy",
+        "timeout": 5
+      }
+    ]
+  }
+}

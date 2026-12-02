@@ -1,0 +1,443 @@
+import Foundation
+
+// MARK: - Colour
+
+public struct RGB: Equatable {
+    public let r: Double
+    public let g: Double
+    public let b: Double
+
+    public init(r: Double, g: Double, b: Double) {
+        self.r = min(max(r, 0), 1)
+        self.g = min(max(g, 0), 1)
+        self.b = min(max(b, 0), 1)
+    }
+
+    /// Accepts "#RRGGBB", "RRGGBB", "#RGB", "RGB", and 8-digit "#RRGGBBAA" (alpha ignored).
+    public init?(hex raw: String) {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("#") { s.removeFirst() }
+        if s.hasPrefix("0x") { s.removeFirst(2) }
+        guard !s.isEmpty, s.allSatisfy({ $0.isHexDigit }) else { return nil }
+
+        switch s.count {
+        case 3:
+            let chars = Array(s)
+            var expanded = ""
+            for c in chars { expanded.append(c); expanded.append(c) }
+            self.init(hexTriplet: expanded)
+        case 6, 8:
+            self.init(hexTriplet: String(s.prefix(6)))
+        default:
+            return nil
+        }
+    }
+
+    private init?(hexTriplet s: String) {
+        guard s.count == 6,
+              let rr = UInt32(s.prefix(2), radix: 16),
+              let gg = UInt32(s.dropFirst(2).prefix(2), radix: 16),
+              let bb = UInt32(s.dropFirst(4).prefix(2), radix: 16) else { return nil }
+        self.init(r: Double(rr) / 255.0, g: Double(gg) / 255.0, b: Double(bb) / 255.0)
+    }
+
+    public var hex: String {
+        String(
+            format: "#%02X%02X%02X",
+            Int((r * 255).rounded()),
+            Int((g * 255).rounded()),
+            Int((b * 255).rounded())
+        )
+    }
+
+    /// Blends this colour toward `other` by `amount` in 0...1.
+    public func mixed(with other: RGB, amount: Double) -> RGB {
+        let t = min(max(amount, 0), 1)
+        return RGB(
+            r: r + (other.r - r) * t,
+            g: g + (other.g - g) * t,
+            b: b + (other.b - b) * t
+        )
+    }
+
+    /// Parses a comma-separated hex palette ("#4285F4,#34A853,#FBBC05").
+    /// Returns nil if empty or if any entry is invalid.
+    public static func parsePalette(_ csv: String) -> [String]? {
+        let tokens = csv
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return nil }
+        var out: [String] = []
+        for token in tokens {
+            guard let rgb = RGB(hex: token) else { return nil }
+            out.append(rgb.hex)
+        }
+        return out
+    }
+}
+
+// MARK: - Preset
+
+public struct Preset: Equatable {
+    /// Aura length in milliseconds.
+    public static let defaultDurationMs = 2200
+    public static let minDurationMs = 300
+    public static let maxDurationMs = 15000
+
+    public var name: String
+    public var colorHex: String
+    public var colors: [String]
+    public var durationMs: Int
+
+    public init(
+        name: String,
+        colorHex: String,
+        colors: [String]? = nil,
+        durationMs: Int = Preset.defaultDurationMs
+    ) {
+        self.name = name
+        self.colorHex = colorHex
+        self.colors = (colors?.isEmpty == false) ? colors! : [colorHex]
+        self.durationMs = Preset.clampDuration(durationMs)
+    }
+
+    public static func clampDuration(_ ms: Int) -> Int {
+        min(max(ms, minDurationMs), maxDurationMs)
+    }
+
+    // MARK: Brand palettes
+
+    /// Shared Google product spectrum (Antigravity, Gemini CLI, etc.).
+    public static let googlePalette: [String] = [
+        "#4285F4", // electric blue
+        "#26C6DA", // aqua teal
+        "#34A853", // fresh green
+        "#FBBC05", // luminous gold
+        "#FF6D3B", // coral orange
+        "#EA4335", // vivid red
+        "#B366FF", // soft orchid violet
+    ]
+
+    public static let antigravityPalette: [String] = googlePalette
+    public static let geminiPalette: [String] = googlePalette
+
+    /// Crisp white and electric blue.
+    public static let hermesPalette: [String] = [
+        "#FFFFFF", // crisp luminous white
+        "#E0F2FE", // ice mist
+        "#38BDF8", // bright sky blue
+        "#0A84FF", // electric apple blue
+        "#FFFFFF", // twin white specular wave
+        "#60A5FA", // soft azure
+        "#1D4ED8", // deep sapphire
+        "#BAE6FD", // cool pale blue
+    ]
+
+    /// Anthropic warm terracotta, coral and peach.
+    public static let claudePalette: [String] = [
+        "#D97757", // terracotta
+        "#E8956F", // warm coral
+        "#F6C2A8", // pale peach
+        "#C85A32", // burnt sienna
+        "#FFAD85", // apricot
+        "#B54A27", // deep rust
+    ]
+
+    /// OpenAI blue, violet and white.
+    public static let codexPalette: [String] = [
+        "#3B82F6", // blue
+        "#6366F1", // indigo
+        "#8B5CF6", // violet
+        "#C4B5FD", // lavender
+        "#FFFFFF", // white
+        "#4C1D95", // deep violet
+    ]
+
+    /// Grok Build (xAI): black-hole obsidian, chrome silver and stark white.
+    public static let grokPalette: [String] = [
+        "#FFFFFF", // stark event-horizon white
+        "#D4D4D8", // liquid chrome silver
+        "#3F3F46", // gunmetal graphite
+        "#09090B", // obsidian black-hole core
+        "#F4F4F5", // bright platinum crest
+        "#71717A", // titanium steel
+    ]
+
+    /// Deep crimson alert. No amber, pink or white.
+    public static let errorPalette: [String] = [
+        "#C1121F", // deep scarlet
+        "#7A0019", // dark crimson
+        "#E01E37", // scarlet
+        "#6A040F", // deep crimson
+        "#A4161A", // crimson
+        "#BA1826", // red
+    ]
+
+    /// Neutral white-and-ice palette for ad-hoc use.
+    public static let customPalette: [String] = [
+        "#FFFFFF",
+        "#BAE6FD",
+        "#60A5FA",
+    ]
+
+    // MARK: Built-ins
+
+    /// Resolves a user-supplied name to its canonical preset key.
+    /// Aliases are matched case-insensitively and trimmed.
+    public static func canonicalName(_ raw: String) -> String {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch key {
+        case "agy": return "antigravity"
+        case "claude-code", "anthropic": return "claude"
+        case "chatgpt", "openai": return "codex"
+        case "grok-build", "xai", "cursor": return "grok"
+        case "gemini-cli", "google": return "gemini"
+        default: return key
+        }
+    }
+
+    public static func builtin(_ name: String) -> Preset? {
+        switch canonicalName(name) {
+        case "antigravity":
+            return Preset(name: "antigravity", colorHex: "#4285F4", colors: antigravityPalette)
+        case "gemini":
+            return Preset(name: "gemini", colorHex: "#4285F4", colors: geminiPalette)
+        case "hermes":
+            return Preset(name: "hermes", colorHex: "#0A84FF", colors: hermesPalette)
+        case "claude":
+            return Preset(name: "claude", colorHex: "#D97757", colors: claudePalette)
+        case "codex":
+            return Preset(name: "codex", colorHex: "#6366F1", colors: codexPalette)
+        case "grok":
+            return Preset(name: "grok", colorHex: "#D4D4D8", colors: grokPalette)
+        case "error":
+            return Preset(name: "error", colorHex: "#C1121F", colors: errorPalette, durationMs: 2400)
+        case "custom":
+            return Preset(name: "custom", colorHex: "#FFFFFF", colors: customPalette)
+        default:
+            return nil
+        }
+    }
+
+    public static let builtinNames: [String] = [
+        "antigravity", "hermes", "claude", "codex", "grok", "gemini", "error", "custom",
+    ]
+
+    /// Order used by `agent-lume showcase`: the six brand border auras.
+    public static let showcaseNames: [String] = [
+        "antigravity", "hermes", "claude", "codex", "grok", "gemini",
+    ]
+}
+
+/// Partial override as written in ~/.config/agent-lume/config.json.
+/// Legacy keys from older versions (channels, blink timing, hardware overrides)
+/// are silently ignored on decode, so existing user configs keep working.
+public struct PresetOverride: Codable, Equatable {
+    public var color: String?
+    public var colors: [String]?
+    public var durationMs: Int?
+
+    public init(color: String? = nil, colors: [String]? = nil, durationMs: Int? = nil) {
+        self.color = color
+        self.colors = colors
+        self.durationMs = durationMs
+    }
+
+    /// Applies this override onto a base preset. Invalid values are ignored (base kept).
+    public func apply(to base: inout Preset) {
+        if let color, let rgb = RGB(hex: color) {
+            base.colorHex = rgb.hex
+            if colors == nil { base.colors = [rgb.hex] }
+        }
+        if let colors {
+            let valid = colors.compactMap { RGB(hex: $0)?.hex }
+            if !valid.isEmpty {
+                base.colors = valid
+                if color == nil { base.colorHex = valid[0] }
+            }
+        }
+        if let durationMs, durationMs > 0 {
+            base.durationMs = Preset.clampDuration(durationMs)
+        }
+    }
+}
+
+public struct PulseConfig: Codable, Equatable {
+    public var version: Int
+    public var presets: [String: PresetOverride]
+
+    public init(version: Int = 1, presets: [String: PresetOverride] = [:]) {
+        self.version = version
+        self.presets = presets
+    }
+
+    public static var defaultConfig: PulseConfig {
+        var presets: [String: PresetOverride] = [:]
+        for name in Preset.builtinNames {
+            guard let preset = Preset.builtin(name) else { continue }
+            presets[name] = PresetOverride(
+                color: preset.colorHex,
+                colors: preset.colors,
+                durationMs: preset.durationMs
+            )
+        }
+        return PulseConfig(version: 1, presets: presets)
+    }
+
+    /// Resolves a preset name against builtins + config overrides. Aliases
+    /// (`agy`, `claude-code`, `anthropic`, `chatgpt`, `openai`, `gemini-cli`, …)
+    /// resolve to their canonical preset.
+    public func preset(for name: String, colorsOverride: String? = nil) -> Preset {
+        let key = Preset.canonicalName(name)
+        var base = Preset.builtin(key) ?? Preset.builtin("custom")!
+        base.name = key
+        if let override = presets[key] {
+            override.apply(to: &base)
+        }
+        if let colorsOverride, let palette = RGB.parsePalette(colorsOverride) {
+            base.colorHex = palette[0]
+            base.colors = palette
+        }
+        return base
+    }
+
+    /// True when `name` is a built-in preset (or alias) or defined in this config.
+    public func isKnown(_ name: String) -> Bool {
+        let key = Preset.canonicalName(name)
+        return Preset.builtin(key) != nil || presets[key] != nil
+    }
+
+    /// Merges a user config over the defaults (user wins). Keys are canonicalised,
+    /// so an override written under an alias (`claude-code`) lands on `claude`.
+    /// Unknown keys are preserved.
+    public static func merge(base: PulseConfig, user: PulseConfig) -> PulseConfig {
+        var merged = base
+        merged.version = max(base.version, user.version)
+        for (name, override) in user.presets {
+            let key = Preset.canonicalName(name)
+            if let existing = merged.presets[key] {
+                merged.presets[key] = PulseConfig.merge(override: override, over: existing)
+            } else {
+                merged.presets[key] = override
+            }
+        }
+        return merged
+    }
+
+    public static func merge(override: PresetOverride, over base: PresetOverride) -> PresetOverride {
+        var out = base
+        if let v = override.color {
+            out.color = v
+            if override.colors == nil { out.colors = nil }
+        }
+        if let v = override.colors {
+            out.colors = v
+            // A palette replacement without an explicit colour lets the palette
+            // drive the primary colour (apply() picks the first stop).
+            if override.color == nil { out.color = nil }
+        }
+        if let v = override.durationMs { out.durationMs = v }
+        return out
+    }
+}
+
+// MARK: - Config IO
+
+public enum ConfigLoader {
+    /// ~/.config/agent-lume/config.json, overridable with AGENT_LUME_CONFIG (used by tests).
+    public static func defaultConfigURL(environment: [String: String] = ProcessInfo.processInfo.environment) -> URL {
+        if let override = environment["AGENT_LUME_CONFIG"], !override.isEmpty {
+            return URL(fileURLWithPath: (override as NSString).expandingTildeInPath)
+        }
+        let home = environment["HOME"] ?? NSHomeDirectory()
+        return URL(fileURLWithPath: home)
+            .appendingPathComponent(".config/agent-lume/config.json")
+    }
+
+    public struct LoadResult: Equatable {
+        public var config: PulseConfig
+        public var warning: String?
+        public var loadedFromDisk: Bool
+    }
+
+    public static func load(from url: URL) -> LoadResult {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            return LoadResult(config: .defaultConfig, warning: nil, loadedFromDisk: false)
+        }
+        do {
+            let data = try Data(contentsOf: url)
+            if data.isEmpty {
+                return LoadResult(config: .defaultConfig, warning: "config is empty; using defaults", loadedFromDisk: false)
+            }
+            let user = try JSONDecoder().decode(PulseConfig.self, from: data)
+            return LoadResult(
+                config: PulseConfig.merge(base: .defaultConfig, user: user),
+                warning: nil,
+                loadedFromDisk: true
+            )
+        } catch {
+            return LoadResult(
+                config: .defaultConfig,
+                warning: "invalid config at \(url.path) (\(error.localizedDescription)); using defaults",
+                loadedFromDisk: false
+            )
+        }
+    }
+
+    public static func defaultConfigJSON() -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(PulseConfig.defaultConfig),
+              let text = String(data: data, encoding: .utf8) else {
+            return "{}"
+        }
+        return text
+    }
+
+    @discardableResult
+    public static func writeDefaultConfig(to url: URL, overwrite: Bool = false) throws -> Bool {
+        if FileManager.default.fileExists(atPath: url.path), !overwrite { return false }
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try defaultConfigJSON().write(to: url, atomically: true, encoding: .utf8)
+        return true
+    }
+}
+
+// MARK: - Request
+
+public struct PulseRequest: Equatable {
+    public var agent: String
+    public var colorHex: String
+    public var colors: [String]
+    public var durationMs: Int
+    public var detach: Bool
+
+    public init(preset: Preset, detach: Bool) {
+        self.agent = preset.name
+        self.colorHex = preset.colorHex
+        self.colors = preset.colors.isEmpty ? [preset.colorHex] : preset.colors
+        self.durationMs = preset.durationMs
+        self.detach = detach
+    }
+
+    /// Builds the final request from a preset + CLI overrides.
+    public static func resolve(
+        preset: Preset,
+        colorsCSV: String?,
+        durationMs: Int?,
+        detach: Bool
+    ) -> PulseRequest? {
+        var finalPreset = preset
+        if let colorsCSV {
+            guard let palette = RGB.parsePalette(colorsCSV) else { return nil }
+            finalPreset.colorHex = palette[0]
+            finalPreset.colors = palette
+        }
+        if let durationMs {
+            guard durationMs > 0 else { return nil }
+            finalPreset.durationMs = Preset.clampDuration(durationMs)
+        }
+        return PulseRequest(preset: finalPreset, detach: detach)
+    }
+}

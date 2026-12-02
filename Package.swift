@@ -1,0 +1,25 @@
+// swift-tools-version:5.9
+import PackageDescription
+
+let package = Package(
+    name: "agent-lume",
+    platforms: [.macOS(.v13)],
+    products: [
+        .executable(name: "agent-lume", targets: ["AgentLume"]),
+        .library(name: "AgentLumeCore", targets: ["AgentLumeCore"]),
+    ],
+    targets: [
+        .target(
+            name: "AgentLumeCore",
+            linkerSettings: [
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreImage"),
+                .linkedFramework("QuartzCore"),
+                .linkedFramework("Metal"),
+            ]
+        ),
+        .executableTarget(name: "AgentLume", dependencies: ["AgentLumeCore"], path: "Sources/agent-lume"),
+        .testTarget(name: "AgentLumeCoreTests", dependencies: ["AgentLumeCore"]),
+    ]
+)

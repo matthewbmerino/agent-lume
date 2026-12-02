@@ -1,0 +1,15 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/agent-lume notify --agent claude --detach",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

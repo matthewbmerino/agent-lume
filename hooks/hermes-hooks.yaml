@@ -1,0 +1,7 @@
+# Merge this block into ~/.hermes/config.yaml.
+# agent-lume prints {} and exits 0, then draws from a detached child.
+
+hooks:
+  on_session_end:
+    - command: "~/.local/bin/agent-lume hook-hermes"
+      timeout: 5

@@ -1,0 +1,402 @@
+import Foundation
+import Darwin
+import AppKit
+import CoreGraphics
+import CoreImage
+import QuartzCore
+
+// MARK: - Logging
+
+public enum PulseLog {
+    public static var verbose: Bool = ProcessInfo.processInfo.environment["AGENT_LUME_VERBOSE"] == "1"
+
+    public static func warn(_ message: String) {
+        FileHandle.standardError.write(Data(("agent-lume: " + message + "\n").utf8))
+    }
+
+    public static func debug(_ message: String) {
+        guard verbose else { return }
+        warn(message)
+    }
+}
+
+// MARK: - Cancellation
+
+/// Process-wide cancellation flag set from SIGINT/SIGTERM/SIGHUP handlers.
+///
+/// The storage is a heap Int32: aligned 32-bit loads/stores are single-instruction
+/// on arm64/x86_64, so a signal handler can set it without allocating or locking
+/// (async-signal-safe) and the render loops observe it between frames.
+public final class CancelFlag {
+    public static let shared = CancelFlag()
+    private let storage: UnsafeMutablePointer<Int32>
+
+    public init() {
+        storage = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+        storage.initialize(to: 0)
+    }
+
+    deinit {
+        storage.deinitialize(count: 1)
+        storage.deallocate()
+    }
+
+    public var isCancelled: Bool {
+        storage.pointee != 0
+    }
+
+    /// Async-signal-safe: single store, no allocation, no locks.
+    public func request() {
+        storage.pointee = 1
+    }
+
+    public func reset() {
+        storage.pointee = 0
+    }
+}
+
+// MARK: - Screen edge aura
+
+/// Draws the aura on a full-screen click-through overlay, falling back to a
+/// three-layer CoreAnimation border when Metal is unavailable.
+public final class ScreenEdgeGlowActuator {
+    public struct Options {
+        public var colorHex: String
+        public var colors: [String]
+        public var durationMs: Int
+        public var cornerRadius: CGFloat
+
+        public init(
+            colorHex: String,
+            colors: [String]? = nil,
+            durationMs: Int = Preset.defaultDurationMs,
+            cornerRadius: CGFloat = 18
+        ) {
+            self.colorHex = colorHex
+            self.colors = (colors?.isEmpty == false) ? colors! : [colorHex]
+            self.durationMs = durationMs
+            self.cornerRadius = cornerRadius
+        }
+    }
+
+    public init() {}
+
+    /// Builds a smooth, closed palette of RGB stops for conic fluid rendering.
+    /// If only one color is provided, synthesizes a luminous 6-stop gradient around it.
+    public static func resolvedPalette(from options: Options) -> [RGB] {
+        var parsed = options.colors.compactMap { RGB(hex: $0) }
+        if parsed.isEmpty, let fallback = RGB(hex: options.colorHex) {
+            parsed = [fallback]
+        }
+        guard !parsed.isEmpty else { return [] }
+        if parsed.count == 1 {
+            let base = parsed[0]
+            let white = RGB(r: 1, g: 1, b: 1)
+            let deep = RGB(r: base.r * 0.45, g: base.g * 0.45, b: base.b * 0.45)
+            let bright = base.mixed(with: white, amount: 0.42)
+            let crest = base.mixed(with: white, amount: 0.72)
+            return [base, bright, crest, base, deep, bright]
+        }
+        return parsed
+    }
+
+    /// Runs the aura for ~durationMs on the main thread. Returns false (and does
+    /// nothing) without a window server, e.g. headless SSH.
+    @discardableResult
+    public func flash(_ options: Options) -> Bool {
+        if !Thread.isMainThread {
+            var result = false
+            DispatchQueue.main.sync { result = self.flashOnMain(options) }
+            return result
+        }
+        return flashOnMain(options)
+    }
+
+    private func flashOnMain(_ options: Options) -> Bool {
+        guard CGMainDisplayID() != 0 else {
+            PulseLog.debug("aura: no main display; skipping")
+            return false
+        }
+        guard !NSScreen.screens.isEmpty, NSScreen.main != nil else {
+            PulseLog.debug("aura: no screens; skipping")
+            return false
+        }
+
+        let palette = ScreenEdgeGlowActuator.resolvedPalette(from: options)
+        guard !palette.isEmpty else {
+            PulseLog.warn("aura: invalid colour '\(options.colorHex)'; skipping")
+            return false
+        }
+
+        _ = NSApplication.shared
+
+        // Metal path.
+        // AGENT_LUME_FORCE_AURORA=1 exercises the CoreAnimation fallback on a
+        // Metal-capable machine (QA for the VM/unsupported-GPU path).
+        let forceFallback = ProcessInfo.processInfo.environment["AGENT_LUME_FORCE_AURORA"] == "1"
+        if !forceFallback, MetalBorderAura.render(palette: palette, options: options) {
+            return true
+        }
+        return renderAuroraFallback(palette: palette, options: options)
+    }
+
+    /// CoreAnimation fallback: three swirling conic gradient ribbons wrapped around
+    /// every screen bezel. Used when Metal is unavailable (VM, unsupported GPU).
+    private func renderAuroraFallback(palette: [RGB], options: Options) -> Bool {
+        let duration = max(0.35, Double(options.durationMs) / 1000.0)
+        var windows: [NSWindow] = []
+
+        // Build closed conic stop arrays (first color repeated at end for zero seam).
+        let primaryCG = closedCGColors(palette)
+
+        let shiftedPalette: [RGB] = {
+            let shift = max(1, palette.count / 2)
+            let rotated = Array(palette[shift...] + palette[..<shift])
+            return rotated.reversed()
+        }()
+        let secondaryCG = closedCGColors(shiftedPalette)
+
+        let white = RGB(r: 1, g: 1, b: 1)
+        let specularPalette = palette.enumerated().map { idx, rgb in
+            rgb.mixed(with: white, amount: idx.isMultiple(of: 2) ? 0.58 : 0.25)
+        }
+        let specularCG = closedCGColors(specularPalette)
+
+        for screen in NSScreen.screens {
+            let frame = screen.frame
+            guard frame.width > 1, frame.height > 1 else { continue }
+            let scale = max(1.0, screen.backingScaleFactor)
+
+            let window = NSWindow(
+                contentRect: frame,
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.isOpaque = false
+            window.backgroundColor = .clear
+            window.hasShadow = false
+            window.ignoresMouseEvents = true
+            window.level = .statusBar
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+            window.isReleasedWhenClosed = false
+            window.alphaValue = 1
+
+            let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            content.wantsLayer = true
+            content.layerUsesCoreImageFilters = true
+
+            guard let rootLayer = content.layer else { continue }
+            rootLayer.backgroundColor = NSColor.clear.cgColor
+            rootLayer.masksToBounds = true
+            rootLayer.contentsScale = scale
+
+            let auroraRoot = CALayer()
+            auroraRoot.frame = content.bounds
+            auroraRoot.contentsScale = scale
+            auroraRoot.opacity = 0
+            rootLayer.addSublayer(auroraRoot)
+
+            let radius = options.cornerRadius
+
+            // Layer 1: Wide ambient aurora spill radiating softly inward from the bezel.
+            let ambientLayer = makeFluidRibbonLayer(
+                bounds: content.bounds,
+                scale: scale,
+                colors: primaryCG,
+                lineWidth: 46,
+                inset: -10,
+                cornerRadius: radius,
+                blurRadius: 34,
+                baseOpacity: 0.86,
+                rotationFrom: 0,
+                rotationTo: .pi * 1.45,
+                orbitRadius: 0,
+                duration: duration,
+                useScreenBlend: false
+            )
+            let swell = CAKeyframeAnimation(keyPath: "transform.scale")
+            swell.values = [1.022, 0.996, 1.007, 0.998, 1.024]
+            swell.keyTimes = [0.0, 0.18, 0.52, 0.76, 1.0]
+            swell.duration = duration
+            swell.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+            swell.isRemovedOnCompletion = false
+            swell.fillMode = .both
+            ambientLayer.add(swell, forKey: "aurora-swell")
+            auroraRoot.addSublayer(ambientLayer)
+
+            // Layer 2: Counter-swirling, orbiting liquid mid-ribbon that pools & flows organically.
+            let liquidLayer = makeFluidRibbonLayer(
+                bounds: content.bounds,
+                scale: scale,
+                colors: secondaryCG,
+                lineWidth: 20,
+                inset: -3,
+                cornerRadius: radius,
+                blurRadius: 14,
+                baseOpacity: 0.92,
+                rotationFrom: 0.4,
+                rotationTo: 0.4 - .pi * 1.25,
+                orbitRadius: min(frame.width, frame.height) * 0.055,
+                duration: duration,
+                useScreenBlend: true
+            )
+            auroraRoot.addSublayer(liquidLayer)
+
+            // Layer 3: Sleek Apple specular hairline gliding swiftly around the bezel.
+            let rimLayer = makeFluidRibbonLayer(
+                bounds: content.bounds,
+                scale: scale,
+                colors: specularCG,
+                lineWidth: 4.5,
+                inset: 0.5,
+                cornerRadius: radius,
+                blurRadius: 2.2,
+                baseOpacity: 0.96,
+                rotationFrom: -0.3,
+                rotationTo: -0.3 + .pi * 2.2,
+                orbitRadius: 0,
+                duration: duration,
+                useScreenBlend: true
+            )
+            auroraRoot.addSublayer(rimLayer)
+
+            // Master Apple-curve opacity envelope: fast silky bloom, breathing hold, soft dissolve.
+            let envelope = CAKeyframeAnimation(keyPath: "opacity")
+            envelope.values = [0.0, 1.0, 0.86, 1.0, 0.0]
+            envelope.keyTimes = [0.0, 0.14, 0.48, 0.72, 1.0]
+            envelope.duration = duration
+            envelope.timingFunctions = [
+                CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
+                CAMediaTimingFunction(name: .easeInEaseOut),
+                CAMediaTimingFunction(name: .easeInEaseOut),
+                CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
+            ]
+            envelope.fillMode = .both
+            envelope.isRemovedOnCompletion = false
+            auroraRoot.add(envelope, forKey: "aurora-envelope")
+
+            window.contentView = content
+            window.orderFrontRegardless()
+            windows.append(window)
+        }
+
+        guard !windows.isEmpty else { return false }
+
+        let deadline = Date().addingTimeInterval(duration + 0.08)
+        while Date() < deadline && !CancelFlag.shared.isCancelled {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
+        }
+
+        for window in windows {
+            window.alphaValue = 0
+            window.orderOut(nil)
+            window.contentView = nil
+            window.close()
+        }
+        return true
+    }
+
+    private func closedCGColors(_ palette: [RGB]) -> [CGColor] {
+        var colors = palette.map { NSColor(srgbRed: $0.r, green: $0.g, blue: $0.b, alpha: 1).cgColor }
+        if let first = colors.first {
+            colors.append(first)
+        }
+        return colors
+    }
+
+    private func makeFluidRibbonLayer(
+        bounds: CGRect,
+        scale: CGFloat,
+        colors: [CGColor],
+        lineWidth: CGFloat,
+        inset: CGFloat,
+        cornerRadius: CGFloat,
+        blurRadius: Double,
+        baseOpacity: Float,
+        rotationFrom: CGFloat,
+        rotationTo: CGFloat,
+        orbitRadius: CGFloat,
+        duration: CFTimeInterval,
+        useScreenBlend: Bool
+    ) -> CALayer {
+        // Parent blur layer blurs the already-masked gradient so the inner edge dissolves smoothly.
+        let blurContainer = CALayer()
+        blurContainer.frame = bounds
+        blurContainer.contentsScale = scale
+        blurContainer.masksToBounds = false
+        blurContainer.opacity = baseOpacity
+
+        if let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(blurRadius, forKey: kCIInputRadiusKey)
+            blurContainer.filters = [blur]
+        }
+        if useScreenBlend, let blend = CIFilter(name: "CIScreenBlendMode") {
+            blurContainer.compositingFilter = blend
+        }
+
+        let maskedHolder = CALayer()
+        maskedHolder.frame = bounds
+        maskedHolder.contentsScale = scale
+        maskedHolder.masksToBounds = false
+
+        let maskShape = CAShapeLayer()
+        maskShape.frame = bounds
+        maskShape.contentsScale = scale
+        let ringRect = bounds.insetBy(dx: inset, dy: inset)
+        maskShape.path = CGPath(
+            roundedRect: ringRect,
+            cornerWidth: cornerRadius,
+            cornerHeight: cornerRadius,
+            transform: nil
+        )
+        maskShape.fillColor = NSColor.clear.cgColor
+        maskShape.strokeColor = NSColor.white.cgColor
+        maskShape.lineWidth = lineWidth
+        maskShape.lineJoin = .round
+        maskedHolder.mask = maskShape
+
+        // Oversized square conic gradient so rotation + orbit never clip the screen corners.
+        let diagonal = ceil(hypot(bounds.width, bounds.height) * 1.35) + orbitRadius * 2
+        let center = CGPoint(x: bounds.midX, y: bounds.midY)
+
+        let conic = CAGradientLayer()
+        conic.type = .conic
+        conic.colors = colors
+        conic.startPoint = CGPoint(x: 0.5, y: 0.5)
+        conic.endPoint = CGPoint(x: 0.5, y: 0.0)
+        conic.bounds = CGRect(x: 0, y: 0, width: diagonal, height: diagonal)
+        conic.position = center
+        conic.contentsScale = scale
+        conic.drawsAsynchronously = true
+
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = rotationFrom
+        spin.toValue = rotationTo
+        spin.duration = duration
+        spin.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
+        spin.fillMode = .both
+        spin.isRemovedOnCompletion = false
+        conic.add(spin, forKey: "aurora-spin")
+
+        if orbitRadius > 1 {
+            let orbit = CAKeyframeAnimation(keyPath: "position")
+            orbit.values = [
+                NSValue(point: CGPoint(x: center.x + orbitRadius, y: center.y)),
+                NSValue(point: CGPoint(x: center.x, y: center.y + orbitRadius * 0.75)),
+                NSValue(point: CGPoint(x: center.x - orbitRadius, y: center.y - orbitRadius * 0.35)),
+                NSValue(point: CGPoint(x: center.x + orbitRadius * 0.5, y: center.y - orbitRadius * 0.75)),
+                NSValue(point: CGPoint(x: center.x + orbitRadius, y: center.y)),
+            ]
+            orbit.duration = duration
+            orbit.calculationMode = .cubicPaced
+            orbit.fillMode = .both
+            orbit.isRemovedOnCompletion = false
+            conic.add(orbit, forKey: "aurora-orbit")
+        }
+
+        maskedHolder.addSublayer(conic)
+        blurContainer.addSublayer(maskedHolder)
+        return blurContainer
+    }
+}

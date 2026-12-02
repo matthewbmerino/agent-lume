@@ -1,0 +1,32 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        run: swift build -c release --product agent-lume
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp .build/release/agent-lume dist/agent-lume
+          codesign --force --sign - dist/agent-lume
+          tar -C dist -czf agent-lume-macos-arm64.tar.gz agent-lume
+          shasum -a 256 agent-lume-macos-arm64.tar.gz > agent-lume-macos-arm64.tar.gz.sha256
+
+      - name: Publish
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            agent-lume-macos-arm64.tar.gz
+            agent-lume-macos-arm64.tar.gz.sha256
