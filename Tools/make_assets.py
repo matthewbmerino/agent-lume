@@ -36,9 +36,10 @@ CAPTIONS = {
     "codex": ("Codex", "OpenAI indigo"),
     "grok": ("Grok Build", "eclipse monochrome"),
     "hermes": ("Hermes", "white and electric blue"),
+    "approval": ("Approval needed", "bright yellow, waiting on you"),
     "error": ("Error state", "deep crimson alert, held longer"),
 }
-ORDER = ["google", "claude", "codex", "grok", "hermes", "error"]
+ORDER = ["google", "claude", "codex", "grok", "hermes", "approval", "error"]
 
 BG_CENTER = (17, 21, 28)
 BG_EDGE = (4, 5, 8)
@@ -141,14 +142,22 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-SHEET_W, SHEET_H = 2400, 1170
-FRAME_W, FRAME_H = 730, 410
-BEZEL = 12
+SHEET_W, SHEET_H = 2400, 940
+FRAME_W, FRAME_H = 540, 303
+BEZEL = 9
 SCREEN_W, SCREEN_H = FRAME_W - 2 * BEZEL, FRAME_H - 2 * BEZEL
+
+# The mockup was authored for a 730x410 tile. Every internal measurement scales
+# with the frame so the 4-over-3 grid keeps the same proportions.
+TILE_SCALE = FRAME_W / 730.0
+
+
+def scaled(value: float) -> int:
+    return max(1, round(value * TILE_SCALE))
 
 
 def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
-    """Six Mac screens, one per preset, laid out as a catalog page."""
+    """Seven Mac screens, one per preset, laid out as a 4-over-3 catalog page."""
     sheet = background(SHEET_W, SHEET_H).convert("RGBA")
     draw = ImageDraw.Draw(sheet)
     margin = 64
@@ -163,19 +172,19 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
 
     draw.text(
         (SHEET_W - margin, 54),
-        "Six presets for AI coding agents",
+        "Seven presets for AI coding agents",
         font=font(19, "Regular"),
         fill=(120, 128, 140),
         anchor="ra",
     )
     draw.line((margin, 104, SHEET_W - margin, 104), fill=(28, 32, 39), width=1)
 
-    columns = 3
-    gap_x, row_gap = 40, 96
-    start_x = (SHEET_W - (columns * FRAME_W + (columns - 1) * gap_x)) // 2
+    # Four screens on the first row, three centred beneath them.
+    top_columns, bottom_columns = 4, 3
+    gap_x, row_gap = 32, 72
     start_y = 148
 
-    # One wallpaper for all six screens: dark, with two soft colour fields.
+    # One wallpaper for all seven screens: dark, with two soft colour fields.
     wallpaper = Image.new("RGBA", (SCREEN_W, SCREEN_H))
     wd = ImageDraw.Draw(wallpaper)
     for y in range(SCREEN_H):
@@ -212,7 +221,7 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
 
     screen_mask = Image.new("L", (SCREEN_W, SCREEN_H), 0)
     ImageDraw.Draw(screen_mask).rounded_rectangle(
-        (0, 0, SCREEN_W - 1, SCREEN_H - 1), radius=10, fill=255
+        (0, 0, SCREEN_W - 1, SCREEN_H - 1), radius=scaled(10), fill=255
     )
 
     for index, preset in enumerate(presets):
@@ -228,44 +237,60 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
         sd = ImageDraw.Draw(screen)
 
         # Menu bar and dock first; the aura overlays them, as the real window does.
-        sd.rectangle((0, 0, SCREEN_W, 15), fill=(26, 30, 37, 255))
-        sd.line((0, 15, SCREEN_W, 15), fill=(44, 49, 58, 255))
-        sd.rounded_rectangle((12, 4, 18, 10), radius=1.5, fill=(210, 214, 222, 255))
+        menu_h = scaled(15)
+        sd.rectangle((0, 0, SCREEN_W, menu_h), fill=(26, 30, 37, 255))
+        sd.line((0, menu_h, SCREEN_W, menu_h), fill=(44, 49, 58, 255))
+        sd.rounded_rectangle(
+            (scaled(12), scaled(4), scaled(18), scaled(10)),
+            radius=scaled(1.5),
+            fill=(210, 214, 222, 255),
+        )
+        dot_size = scaled(4)
         for dot in range(3):
-            dx = SCREEN_W - 16 - dot * 12
-            sd.ellipse((dx, 6, dx + 3, 9), fill=(160, 166, 176, 255))
-        sd.text((26, 3), "File   Edit   View", font=font(9, "Regular"), fill=(150, 156, 166))
+            dx = SCREEN_W - scaled(16) - dot * scaled(12)
+            sd.ellipse((dx, scaled(6), dx + dot_size, scaled(6) + dot_size), fill=(160, 166, 176, 255))
         sd.text(
-            (SCREEN_W - 26, 3),
+            (scaled(26), scaled(3)),
+            "File   Edit   View",
+            font=font(scaled(9), "Regular"),
+            fill=(150, 156, 166),
+        )
+        sd.text(
+            (SCREEN_W - scaled(26), scaled(3)),
             "9:41",
-            font=font(9, "Medium"),
+            font=font(scaled(9), "Medium"),
             fill=(185, 191, 201),
             anchor="ra",
         )
 
         # A synthetic terminal window: context, no readable content.
-        win_w, win_h = 430, 182
+        win_w, win_h = scaled(430), scaled(182)
         win_x = (SCREEN_W - win_w) // 2
-        win_y = 66
+        win_y = scaled(66)
         sd.rounded_rectangle(
             (win_x, win_y, win_x + win_w, win_y + win_h),
-            radius=8,
+            radius=scaled(8),
             fill=(9, 11, 15, 255),
             outline=(34, 39, 47, 255),
             width=1,
         )
         sd.rounded_rectangle(
-            (win_x + 1, win_y + 1, win_x + win_w - 1, win_y + 17),
-            radius=7,
+            (win_x + 1, win_y + 1, win_x + win_w - 1, win_y + scaled(17)),
+            radius=scaled(7),
             fill=(20, 23, 29, 255),
         )
         sd.rectangle(
-            (win_x + 1, win_y + 10, win_x + win_w - 1, win_y + 17),
+            (win_x + 1, win_y + scaled(10), win_x + win_w - 1, win_y + scaled(17)),
             fill=(20, 23, 29, 255),
         )
         for dot, color in enumerate([(239, 68, 68), (245, 158, 11), (16, 185, 129)]):
             sd.ellipse(
-                (win_x + 10 + dot * 10, win_y + 6, win_x + 14 + dot * 10, win_y + 10),
+                (
+                    win_x + scaled(10) + dot * scaled(10),
+                    win_y + scaled(6),
+                    win_x + scaled(14) + dot * scaled(10),
+                    win_y + scaled(10),
+                ),
                 fill=color,
             )
         bars = [
@@ -280,17 +305,22 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
         ]
         for bx, by, bw, color in bars:
             sd.rounded_rectangle(
-                (win_x + bx, win_y + by, win_x + bx + bw, win_y + by + 5),
-                radius=2.5,
+                (
+                    win_x + scaled(bx),
+                    win_y + scaled(by),
+                    win_x + scaled(bx + bw),
+                    win_y + scaled(by + 5),
+                ),
+                radius=scaled(2.5),
                 fill=color,
             )
 
-        dock_w, dock_h = 210, 18
+        dock_w, dock_h = scaled(210), scaled(18)
         dock_x = (SCREEN_W - dock_w) // 2
-        dock_y = SCREEN_H - dock_h - 8
+        dock_y = SCREEN_H - dock_h - scaled(8)
         sd.rounded_rectangle(
             (dock_x, dock_y, dock_x + dock_w, dock_y + dock_h),
-            radius=9,
+            radius=scaled(9),
             fill=(24, 28, 35, 255),
             outline=(52, 58, 68, 255),
             width=1,
@@ -303,10 +333,10 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
             (239, 68, 68),
         ]
         for icon, color in enumerate(icons):
-            ix = dock_x + 22 + icon * 38
+            ix = dock_x + scaled(22) + icon * scaled(38)
             sd.rounded_rectangle(
-                (ix, dock_y + 4, ix + 9, dock_y + 13),
-                radius=2.2,
+                (ix, dock_y + scaled(4), ix + scaled(9), dock_y + scaled(13)),
+                radius=scaled(2.2),
                 fill=color + (255,),
             )
 
@@ -316,33 +346,37 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
         fd = ImageDraw.Draw(frame)
         fd.rounded_rectangle(
             (0, 0, FRAME_W - 1, FRAME_H - 1),
-            radius=16,
+            radius=scaled(16),
             fill=(28, 32, 38, 255),
             outline=(54, 60, 70, 255),
             width=1,
         )
-        fd.line((18, 1, FRAME_W - 18, 1), fill=(70, 76, 86, 255))
+        fd.line((scaled(18), 1, FRAME_W - scaled(18), 1), fill=(70, 76, 86, 255))
         fd.rounded_rectangle(
-            (FRAME_W // 2 - 35, 3, FRAME_W // 2 + 35, 9),
-            radius=3,
+            (FRAME_W // 2 - scaled(35), scaled(3), FRAME_W // 2 + scaled(35), scaled(9)),
+            radius=scaled(3),
             fill=(4, 5, 7, 255),
         )
         frame.paste(screen, (BEZEL, BEZEL), screen_mask)
 
-        row, column = divmod(index, columns)
-        x = start_x + column * (FRAME_W + gap_x)
+        # Row one holds four screens; row two holds three, centred beneath it.
+        row, column = divmod(index, top_columns)
+        columns_in_row = top_columns if row == 0 else bottom_columns
+        row_width = columns_in_row * FRAME_W + (columns_in_row - 1) * gap_x
+        row_x = (SHEET_W - row_width) // 2
+        x = row_x + column * (FRAME_W + gap_x)
         y = start_y + row * (FRAME_H + row_gap)
         sheet.paste(frame, (x, y), frame)
 
         draw.rounded_rectangle(
-            (x, y + FRAME_H + 37, x + 4, y + FRAME_H + 51),
-            radius=2,
+            (x, y + FRAME_H + scaled(37), x + scaled(4), y + FRAME_H + scaled(51)),
+            radius=scaled(2),
             fill=preset["colors"][0],
         )
         draw.text(
-            (x + 16, y + FRAME_H + 30),
+            (x + scaled(16), y + FRAME_H + scaled(30)),
             preset["name"],
-            font=font(38, "Semibold"),
+            font=font(scaled(38), "Semibold"),
             fill=(240, 243, 248),
             anchor="la",
         )

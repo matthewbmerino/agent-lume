@@ -1,12 +1,12 @@
 # agent-lume
 
-A glow around the edge of your screen when an AI coding agent finishes or fails.
+A glow around the edge of your screen when an AI coding agent finishes, needs approval, or fails.
 
 Native Swift. No dependencies, no network, no telemetry.
 
-![Six presets: Antigravity / Gemini CLI, Claude Code, Codex, Grok Build, Hermes, Error state](assets/presets.png)
+![Seven presets: Antigravity / Gemini CLI, Claude Code, Codex, Grok Build, Hermes, Approval needed, Error state](assets/presets.png)
 
-[Six effects, 13 seconds](assets/demo.mp4)
+[Seven effects, 16 seconds](assets/demo.mp4)
 
 ## Install
 
@@ -45,6 +45,7 @@ agent-lume showcase
 | `codex` | `chatgpt`, `openai` | OpenAI indigo |
 | `grok` | `grok-build`, `xai`, `cursor` | Eclipse monochrome |
 | `hermes` | | White and electric blue |
+| `approval` | `attention`, `waiting`, `input` | Bright yellow, 2400 ms |
 | `error` | | Deep crimson alert, 2400 ms |
 | `custom` | | Your own palette |
 
@@ -74,7 +75,7 @@ A borderless, click-through window on each display holds a full-screen `CAMetalL
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 26 cases, 275 assertions
+./scripts/test.sh              # 26 cases, 301 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 

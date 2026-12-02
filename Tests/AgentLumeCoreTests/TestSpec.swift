@@ -82,6 +82,12 @@ public enum TestSpec {
             t.equal(gemini.colors, Preset.googlePalette, "gemini shares google palette with antigravity")
             t.equal(gemini.colors, ag.colors, "all google products share identical palette")
 
+            guard let approval = Preset.builtin("approval") else { t.expect(false, "missing approval preset"); return }
+            t.equal(approval.colorHex, "#FFD60A", "approval yellow primary")
+            t.equal(approval.colors, Preset.approvalPalette, "approval palette")
+            t.expect(!approval.colors.contains("#FF6D3B"), "approval palette has no orange")
+            t.equal(approval.durationMs, 2400, "approval holds slightly longer")
+
             guard let err = Preset.builtin("error") else { t.expect(false, "missing error preset"); return }
             t.equal(err.colorHex, "#C1121F", "error colour")
             t.equal(err.durationMs, 2400, "error aura runs slightly longer")
@@ -90,7 +96,7 @@ public enum TestSpec {
             t.equal(custom.colorHex, "#FFFFFF", "custom primary colour")
             t.equal(custom.colors, ["#FFFFFF", "#BAE6FD", "#60A5FA"], "custom palette")
 
-            t.equal(Preset.builtinNames.count, 8, "eight built-in presets")
+            t.equal(Preset.builtinNames.count, 9, "nine built-in presets")
             for name in Preset.builtinNames {
                 t.isNotNil(Preset.builtin(name), "\(name) resolves")
                 t.expect(!(Preset.builtin(name)?.colors.isEmpty ?? true), "\(name) has a palette")
@@ -111,6 +117,10 @@ public enum TestSpec {
             t.equal(Preset.canonicalName("grok-build"), "grok", "grok-build -> grok")
             t.equal(Preset.canonicalName("xai"), "grok", "xai -> grok")
             t.equal(Preset.canonicalName("cursor"), "grok", "legacy cursor -> grok")
+            t.equal(Preset.canonicalName("attention"), "approval", "attention -> approval")
+            t.equal(Preset.canonicalName("waiting"), "approval", "waiting -> approval")
+            t.equal(Preset.canonicalName("input"), "approval", "input -> approval")
+            t.equal(Preset.canonicalName("  Input  "), "approval", "approval alias trimmed and lowercased")
             t.equal(Preset.canonicalName("Deploy"), "deploy", "custom names are only lowercased")
 
             for alias in ["claude-code", "anthropic"] {
@@ -125,6 +135,12 @@ public enum TestSpec {
             t.equal(Preset.builtin("gemini-cli")?.name, "gemini", "gemini-cli preset name")
             t.equal(Preset.builtin("agy")?.name, "antigravity", "agy preset name")
             t.equal(Preset.builtin("agy")?.colors, Preset.googlePalette, "agy palette")
+
+            for alias in ["attention", "waiting", "input"] {
+                t.equal(Preset.builtin(alias)?.name, "approval", "\(alias) preset carries the canonical name")
+                t.equal(Preset.builtin(alias)?.colorHex, "#FFD60A", "\(alias) uses the approval palette")
+            }
+            t.equal(Preset.builtin("input")?.durationMs, 2400, "input inherits the approval duration")
         },
 
         TestCase("configDefaultsSerialize") { t in
@@ -140,6 +156,9 @@ public enum TestSpec {
                 t.isNotNil(decoded.presets[name], "\(name) present")
             }
             t.equal(decoded.presets.count, Preset.builtinNames.count, "every built-in preset serialised")
+            t.equal(decoded.presets["approval"]?.color, "#FFD60A", "approval colour serialised")
+            t.equal(decoded.presets["approval"]?.colors, Preset.approvalPalette, "approval palette serialised")
+            t.equal(decoded.presets["approval"]?.durationMs, 2400, "approval duration serialised")
             t.equal(decoded.presets["error"]?.durationMs, 2400, "error duration serialised")
 
             for legacy in ["\"channels\"", "\"blinks\"", "\"style\"", "\"soundName\"", "\"hapticTaps\""] {
@@ -242,6 +261,9 @@ public enum TestSpec {
             t.equal(config.preset(for: "claude-code").name, "claude", "claude-code resolves")
             t.equal(config.preset(for: "openai").colorHex, "#6366F1", "openai resolves to codex")
             t.equal(config.preset(for: "gemini-cli").colors, Preset.geminiPalette, "gemini-cli palette")
+            t.equal(config.preset(for: "waiting").name, "approval", "waiting resolves to approval")
+            t.equal(config.preset(for: "input").colorHex, "#FFD60A", "input resolves to the approval colour")
+            t.equal(config.preset(for: "attention").durationMs, 2400, "attention inherits the approval duration")
 
             let unknown = config.preset(for: "whatever")
             t.equal(unknown.name, "whatever", "name preserved")
@@ -255,6 +277,7 @@ public enum TestSpec {
             t.expect(config.isKnown("antigravity"), "builtin is known")
             t.expect(config.isKnown("agy"), "alias is known")
             t.expect(config.isKnown("claude-code"), "claude-code is known")
+            t.expect(config.isKnown("attention"), "approval alias is known")
             t.expect(!config.isKnown("not-a-preset"), "unknown name is rejected")
 
             let custom = PulseConfig(version: 1, presets: ["deploy": PresetOverride(color: "#00FF00")])
@@ -485,6 +508,7 @@ public enum TestSpec {
             )
             t.equal(Preset.showcaseNames.count, 6, "exactly six brand auras")
             t.expect(!Preset.showcaseNames.contains("error"), "error is not part of the showcase")
+            t.expect(!Preset.showcaseNames.contains("approval"), "approval is not part of the showcase")
             t.expect(!Preset.showcaseNames.contains("custom"), "custom is not part of the showcase")
             for name in Preset.showcaseNames {
                 guard let preset = Preset.builtin(name) else { t.expect(false, "\(name) missing"); continue }

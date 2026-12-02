@@ -10,6 +10,18 @@
           }
         ]
       }
+    ],
+    "Notification": [
+      {
+        "matcher": "permission_prompt|elicitation_dialog",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/agent-lume notify --agent approval --detach",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

@@ -55,7 +55,7 @@ public enum CLIParser {
     agent-lume — a screen-edge glow for AI coding agents
 
     USAGE
-      agent-lume notify --agent <antigravity|hermes|claude|codex|grok|gemini|error|custom> [options]
+      agent-lume notify --agent <antigravity|hermes|claude|codex|grok|gemini|approval|error|custom> [options]
       agent-lume showcase [--agent <name>] [--colors <csv>]
       agent-lume hook-agy [--dry-run]
       agent-lume hook-hermes [--dry-run]
@@ -63,14 +63,15 @@ public enum CLIParser {
       agent-lume help | version
 
     PRESETS
-      antigravity (agy)                Google rainbow spectrum
-      hermes                           White and electric blue
-      claude (claude-code, anthropic)  Anthropic terracotta
-      codex (chatgpt, openai)          OpenAI indigo
-      grok (grok-build, xai, cursor)   Grok Build obsidian and chrome
-      gemini (gemini-cli, google)      Google rainbow spectrum (same as Antigravity)
-      error                            Deep crimson, slightly longer
-      custom                           Your own palette
+      antigravity (agy)                     Google rainbow spectrum
+      hermes                                White and electric blue
+      claude (claude-code, anthropic)       Anthropic terracotta
+      codex (chatgpt, openai)               OpenAI indigo
+      grok (grok-build, xai, cursor)        Grok Build obsidian and chrome
+      gemini (gemini-cli, google)           Google rainbow spectrum (same as Antigravity)
+      approval (attention, waiting, input)  Bright yellow, waiting on you
+      error                                 Deep crimson, slightly longer
+      custom                                Your own palette
 
     NOTIFY OPTIONS
       --agent <name>       Preset to fire (see PRESETS; aliases accepted)

@@ -164,6 +164,15 @@ public struct Preset: Equatable {
         "#71717A", // titanium steel
     ]
 
+    /// Bright solar yellow for approval / input-needed states. No orange.
+    public static let approvalPalette: [String] = [
+        "#FFE600", // bright canary yellow
+        "#FFD60A", // Apple system yellow
+        "#FFF4A3", // pale luminous crest
+        "#F5C400", // rich gold
+        "#FFEA00", // vivid yellow
+    ]
+
     /// Deep crimson alert. No amber, pink or white.
     public static let errorPalette: [String] = [
         "#C1121F", // deep scarlet
@@ -193,6 +202,7 @@ public struct Preset: Equatable {
         case "chatgpt", "openai": return "codex"
         case "grok-build", "xai", "cursor": return "grok"
         case "gemini-cli", "google": return "gemini"
+        case "attention", "waiting", "input": return "approval"
         default: return key
         }
     }
@@ -211,6 +221,8 @@ public struct Preset: Equatable {
             return Preset(name: "codex", colorHex: "#6366F1", colors: codexPalette)
         case "grok":
             return Preset(name: "grok", colorHex: "#D4D4D8", colors: grokPalette)
+        case "approval":
+            return Preset(name: "approval", colorHex: "#FFD60A", colors: approvalPalette, durationMs: 2400)
         case "error":
             return Preset(name: "error", colorHex: "#C1121F", colors: errorPalette, durationMs: 2400)
         case "custom":
@@ -221,7 +233,7 @@ public struct Preset: Equatable {
     }
 
     public static let builtinNames: [String] = [
-        "antigravity", "hermes", "claude", "codex", "grok", "gemini", "error", "custom",
+        "antigravity", "hermes", "claude", "codex", "grok", "gemini", "approval", "error", "custom",
     ]
 
     /// Order used by `agent-lume showcase`: the six brand border auras.
