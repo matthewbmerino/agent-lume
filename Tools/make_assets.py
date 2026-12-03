@@ -28,6 +28,9 @@ FONT_PATH = "/System/Library/Fonts/SFNS.ttf"
 W, H = 1920, 1080
 FPS = 30
 WORDMARK = "agent-lume"
+# MacBook Pro camera-housing geometry at 1920x1080 (matches v1.3.0 notch SDF).
+NOTCH_W, NOTCH_H, NOTCH_R = 248, 46, 14
+CORNER_R = 26
 
 # slug -> (title, subtitle). Colors and durations come from the app.
 CAPTIONS = {
@@ -237,7 +240,10 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
         sd = ImageDraw.Draw(screen)
 
         # Menu bar and dock first; the aura overlays them, as the real window does.
-        menu_h = scaled(15)
+        notch_w_tile = round(NOTCH_W * SCREEN_W / W)
+        notch_h_tile = round(NOTCH_H * SCREEN_H / H)
+        notch_r_tile = max(3, round(NOTCH_R * SCREEN_H / H))
+        menu_h = max(scaled(15), notch_h_tile)
         sd.rectangle((0, 0, SCREEN_W, menu_h), fill=(26, 30, 37, 255))
         sd.line((0, menu_h, SCREEN_W, menu_h), fill=(44, 49, 58, 255))
         sd.rounded_rectangle(
@@ -347,17 +353,29 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
         fd.rounded_rectangle(
             (0, 0, FRAME_W - 1, FRAME_H - 1),
             radius=scaled(16),
-            fill=(28, 32, 38, 255),
-            outline=(54, 60, 70, 255),
+            fill=(10, 12, 16, 255),
+            outline=(58, 64, 76, 255),
             width=1,
         )
-        fd.line((scaled(18), 1, FRAME_W - scaled(18), 1), fill=(70, 76, 86, 255))
-        fd.rounded_rectangle(
-            (FRAME_W // 2 - scaled(35), scaled(3), FRAME_W // 2 + scaled(35), scaled(9)),
-            radius=scaled(3),
-            fill=(4, 5, 7, 255),
-        )
+        fd.line((scaled(18), 1, FRAME_W - scaled(18), 1), fill=(76, 82, 94, 255))
         frame.paste(screen, (BEZEL, BEZEL), screen_mask)
+
+        # Physical MacBook Pro camera notch dropping seamlessly from the top glass bezel.
+        nx0 = FRAME_W // 2 - notch_w_tile // 2
+        nx1 = FRAME_W // 2 + notch_w_tile // 2
+        ny1 = BEZEL + notch_h_tile
+        fd.rounded_rectangle(
+            (nx0, 2, nx1, ny1),
+            radius=notch_r_tile,
+            fill=(10, 12, 16, 255),
+        )
+        # Square off the top of the notch so it merges cleanly into the top bezel.
+        fd.rectangle((nx0, 2, nx1, BEZEL + notch_r_tile), fill=(10, 12, 16, 255))
+        # Subtle camera lens glint centered in the housing.
+        cam_cx = FRAME_W // 2
+        cam_cy = BEZEL + notch_h_tile // 2 - 1
+        fd.ellipse((cam_cx - 2, cam_cy - 2, cam_cx + 2, cam_cy + 2), fill=(22, 26, 36, 255))
+        fd.point((cam_cx, cam_cy), fill=(52, 68, 96, 255))
 
         # Row one holds four screens; row two holds three, centred beneath it.
         row, column = divmod(index, top_columns)
@@ -437,6 +455,14 @@ def main() -> None:
         str(H),
         "--fps",
         str(FPS),
+        "--notch-width",
+        str(NOTCH_W),
+        "--notch-height",
+        str(NOTCH_H),
+        "--notch-radius",
+        str(NOTCH_R),
+        "--corner-radius",
+        str(CORNER_R),
     ]
     if args.sheet_only:
         render_args.append("--stills")
@@ -460,6 +486,13 @@ def main() -> None:
         for frame in files:
             img = bg.convert("RGBA")
             img.alpha_composite(Image.open(frame).convert("RGBA"))
+            # Matte-black MacBook Pro camera housing so the notch contour reads cleanly.
+            nd = ImageDraw.Draw(img)
+            nx0, nx1 = W // 2 - NOTCH_W // 2, W // 2 + NOTCH_W // 2
+            nd.rounded_rectangle((nx0, -NOTCH_R, nx1, NOTCH_H), radius=NOTCH_R, fill=(4, 5, 8, 255))
+            cam_cx, cam_cy = W // 2, NOTCH_H // 2
+            nd.ellipse((cam_cx - 6, cam_cy - 6, cam_cx + 6, cam_cy + 6), fill=(18, 22, 30, 255))
+            nd.ellipse((cam_cx - 2, cam_cy - 2, cam_cx + 2, cam_cy + 2), fill=(44, 60, 88, 255))
             draw_caption(img, preset["name"], preset["subtitle"], preset["colors"])
             draw_wordmark(img)
             img.convert("RGB").save(labeled_dir / f"{index:04d}.png")

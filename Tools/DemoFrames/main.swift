@@ -67,6 +67,10 @@ var fps = 30
 var only: String? = nil
 var presetsPath: String? = nil
 var stills = false
+var notchWidth: Float = 0
+var notchHeight: Float = 0
+var notchRadius: Float = 0
+var cornerRadius: Float = 0
 
 var args = Array(CommandLine.arguments.dropFirst())
 var index = 0
@@ -86,6 +90,10 @@ while index < args.count {
     case "--only": only = next()
     case "--presets": presetsPath = next()
     case "--stills": stills = true
+    case "--notch-width": notchWidth = Float(next()) ?? notchWidth
+    case "--notch-height": notchHeight = Float(next()) ?? notchHeight
+    case "--notch-radius": notchRadius = Float(next()) ?? notchRadius
+    case "--corner-radius": cornerRadius = Float(next()) ?? cornerRadius
     default: fail("unknown flag \(flag)")
     }
     index += 1
@@ -207,10 +215,10 @@ for preset in presets {
             duration: Float(preset.duration),
             colorCount: Int32(min(palette.count, 8)),
             reduceMotion: 0,
-            // Demo frames reproduce the v1.2.1 SDR look byte-for-byte.
+            // Demo frames stay SDR for PNG/MP4 compositing; optional notch matches MacBook Pro.
             edrHeadroom: 1.0,
-            cornerRadius: 0,
-            notchRect: SIMD4<Float>(repeating: 0),
+            cornerRadius: cornerRadius,
+            notchRect: SIMD4<Float>(0, notchWidth, notchHeight, notchRadius),
             c0: padded[0], c1: padded[1], c2: padded[2], c3: padded[3],
             c4: padded[4], c5: padded[5], c6: padded[6], c7: padded[7]
         )
