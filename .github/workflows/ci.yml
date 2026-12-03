@@ -3,7 +3,19 @@ name: ci
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "assets/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "AGENTS.md"
+      - "LICENSE"
   pull_request:
+    paths-ignore:
+      - "assets/**"
+      - "README.md"
+      - "CHANGELOG.md"
+      - "AGENTS.md"
+      - "LICENSE"
 
 jobs:
   test:

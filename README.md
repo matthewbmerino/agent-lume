@@ -2,11 +2,18 @@
 
 A glow around the edge of your screen when an AI agent finishes, needs approval, or fails.
 
-Native Swift. No dependencies, no network, no telemetry.
+Native Swift. No dependencies, no network, no telemetry. Built for macOS: curves around the MacBook notch, taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, stays invisible on screen shares, and respects Reduce Motion.
 
 ![Seven presets: Antigravity / Gemini CLI, Claude Code, Codex, Grok Build, Hermes, Approval needed, Error state](assets/presets.png)
 
-[Seven effects, 16 seconds](assets/demo.mp4)
+<details>
+<summary>Watch 16-second demo</summary>
+
+![agent-lume live aura demo across all seven presets](assets/demo.gif)
+
+[Download full-resolution MP4](assets/demo.mp4)
+
+</details>
 
 ## Install
 
@@ -53,7 +60,7 @@ Approvals (`approval` yellow) always break through in both modes so a prompt nev
 
 Prefer to wire the hooks yourself? Each file in [`hooks/`](hooks) is safe to merge by hand:
 
-**Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `.agents/hooks.json`.
+**Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `~/.gemini/config/hooks.json`.
 
 **Claude Code**: merge [`hooks/claude-code-hooks.json`](hooks/claude-code-hooks.json) into `~/.claude/settings.json`.
 
