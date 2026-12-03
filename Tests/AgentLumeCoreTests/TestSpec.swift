@@ -2637,6 +2637,516 @@ public enum TestSpec {
             t.expect(CLIParser.usageText.contains("agent-lume boot"), "usage documents boot")
             t.expect(CLIParser.usageText.contains("--no-login"), "usage documents --no-login")
         },
+
+        // MARK: - v1.3.2 deep-work hardening (hermetic)
+
+        TestCase("runnerHoldBypassesRevisitWhenAway") { t in
+            let dir = makeTempDir("runner-hold-revisit")
+            defer { removeTempDir(dir) }
+
+            let away = MockPresence(snapshotValue: PresenceSnapshot(
+                isScreenLocked: true,
+                isDisplayAsleep: false,
+                isOnConsole: true,
+                idleSeconds: 0
+            ))
+            var deferred: PendingAura?
+            var drawn: [String] = []
+            let runner = Runner(
+                config: .defaultConfig,
+                presenceProvider: away,
+                stateDir: dir,
+                onDefer: { deferred = $0 },
+                onDraw: { drawn.append($0.agent) }
+            )
+
+            guard let preset = Preset.builtin("approval") else { t.expect(false, "approval preset missing"); return }
+
+            let held = PulseRequest(
+                preset: preset, detach: false, hold: true, display: .main,
+                revisit: true, revisitIdleSeconds: 180
+            )
+            t.equal(runner.execute(held), 0, "a held glow exits 0")
+            t.equal(drawn, ["approval"], "--hold draws even while the user is away")
+            t.isNil(deferred, "--hold is never deferred into revisit")
+            t.expect(
+                !FileManager.default.fileExists(atPath: PendingQueue(directory: dir).fileURL.path),
+                "a held glow is never queued"
+            )
+            t.expect(
+                !FileManager.default.fileExists(atPath: dir.appendingPathComponent(AuraCoordinator.fileName).path),
+                "the lease is released after the draw"
+            )
+
+            let transient = PulseRequest(
+                preset: preset, detach: false, display: .main,
+                revisit: true, revisitIdleSeconds: 180
+            )
+            t.equal(runner.execute(transient), 0, "a transient glow exits 0")
+            t.equal(deferred?.agent, "approval", "a non-hold glow still defers while away")
+            t.equal(drawn.count, 1, "nothing extra was drawn")
+        },
+
+        TestCase("auraCoordinatorOverlapHandoff") { t in
+            let dir = makeTempDir("aura-overlap")
+            defer { removeTempDir(dir) }
+
+            let oldPID: Int32 = 4242
+            let deadPID: Int32 = 999_999
+            let live: Set<Int32> = [oldPID]
+            var signalled: [Int32] = []
+
+            let coordinator = AuraCoordinator(
+                directory: dir,
+                isAlive: { live.contains($0) },
+                signalTerminate: { signalled.append($0) }
+            )
+            let leaseURL = dir.appendingPathComponent(AuraCoordinator.fileName)
+
+            func seed(_ pid: Int32, priority: Int, hold: Bool, startedAt: Double, uptimeAtStart: Double? = nil) {
+                let lease = ActiveAuraLease(
+                    pid: pid,
+                    priority: priority,
+                    isHold: hold,
+                    startedAt: startedAt,
+                    uptimeAtStart: uptimeAtStart
+                )
+                guard let data = try? JSONEncoder().encode(lease) else {
+                    t.expect(false, "could not encode the seed lease")
+                    return
+                }
+                try? data.write(to: leaseURL, options: .atomic)
+            }
+            func stored() -> ActiveAuraLease? {
+                guard let data = try? Data(contentsOf: leaseURL) else { return nil }
+                return try? JSONDecoder().decode(ActiveAuraLease.self, from: data)
+            }
+
+            // Idle directory: claimed outright.
+            t.equal(
+                coordinator.acquire(agent: "claude", hold: false, myPID: 1000, now: 500),
+                .claimed(preemptedPID: nil),
+                "an idle directory is claimed"
+            )
+            t.equal(stored()?.pid, 1000, "our lease is written")
+            t.equal(stored()?.priority, 1, "a completion is priority 1")
+            t.expect(signalled.isEmpty, "nothing was signalled")
+
+            // Equal priority: the newcomer preempts.
+            seed(oldPID, priority: 1, hold: false, startedAt: 500)
+            t.equal(
+                coordinator.acquire(agent: "claude", hold: false, myPID: 1001, now: 510),
+                .claimed(preemptedPID: oldPID),
+                "equal priority preempts the incumbent"
+            )
+            t.equal(signalled, [oldPID], "the outgoing completion is asked to dissolve")
+            signalled.removeAll()
+
+            // Higher priority preempts.
+            seed(oldPID, priority: 1, hold: false, startedAt: 500)
+            t.equal(
+                coordinator.acquire(agent: "approval", hold: false, myPID: 1002, now: 510),
+                .claimed(preemptedPID: oldPID),
+                "an approval preempts a completion"
+            )
+            t.equal(signalled, [oldPID], "the completion is signalled")
+            signalled.removeAll()
+
+            // Lower priority yields and never touches the incumbent.
+            seed(oldPID, priority: 3, hold: false, startedAt: 500)
+            t.equal(
+                coordinator.acquire(agent: "claude", hold: false, myPID: 1003, now: 510),
+                .yielded,
+                "a completion yields to a live approval"
+            )
+            t.expect(signalled.isEmpty, "yielding never signals")
+            t.equal(stored()?.pid, oldPID, "the incumbent lease survives a yield")
+
+            // A live --hold is never interrupted by a transient glow.
+            seed(oldPID, priority: 4, hold: true, startedAt: 500)
+            t.equal(
+                coordinator.acquire(agent: "claude", hold: false, myPID: 1004, now: 510),
+                .yielded,
+                "a completion yields to a live hold"
+            )
+            t.equal(
+                coordinator.acquire(agent: "approval", hold: false, myPID: 1005, now: 511),
+                .yielded,
+                "an approval yields to a live hold"
+            )
+            t.expect(signalled.isEmpty, "a live hold is never signalled")
+            t.equal(stored()?.pid, oldPID, "the hold lease survives")
+
+            // A second --hold may take over from the old one.
+            t.equal(
+                coordinator.acquire(agent: "claude", hold: true, myPID: 1006, now: 512),
+                .claimed(preemptedPID: oldPID),
+                "an incoming hold preempts an old hold"
+            )
+            t.equal(signalled, [oldPID], "the old hold is signalled")
+            signalled.removeAll()
+
+            // Dead PIDs are overwritten silently.
+            seed(deadPID, priority: 4, hold: true, startedAt: 500)
+            t.equal(
+                coordinator.acquire(agent: "claude", hold: false, myPID: 1007, now: 510),
+                .claimed(preemptedPID: nil),
+                "a dead pid is not preempted"
+            )
+            t.expect(signalled.isEmpty, "a dead pid is never signalled")
+
+            // Leases older than maxAgeSeconds are stale even if the pid looks alive.
+            seed(oldPID, priority: 4, hold: true, startedAt: 500)
+            t.equal(
+                coordinator.acquire(
+                    agent: "claude", hold: false, myPID: 1008,
+                    now: 500 + AuraCoordinator.maxAgeSeconds + 5
+                ),
+                .claimed(preemptedPID: nil),
+                "an expired lease is never preempted"
+            )
+            t.expect(signalled.isEmpty, "an expired pid is never signalled")
+
+            // A hold that slept through the window still owns the screen: the wall
+            // clock advances during sleep, the aura's render clock does not.
+            seed(
+                oldPID, priority: 4, hold: true, startedAt: 500,
+                uptimeAtStart: ProcessInfo.processInfo.systemUptime - 5
+            )
+            t.equal(
+                coordinator.acquire(agent: "approval", hold: false, myPID: 1010, now: 900),
+                .yielded,
+                "a hold that slept through the window still owns the screen"
+            )
+            t.expect(signalled.isEmpty, "sleeping never gets a live hold signalled")
+
+            // A pre-reboot lease (uptime went backwards) falls back to the wall clock.
+            seed(
+                oldPID, priority: 4, hold: true, startedAt: 500,
+                uptimeAtStart: ProcessInfo.processInfo.systemUptime + 1000
+            )
+            t.equal(
+                coordinator.acquire(agent: "approval", hold: false, myPID: 1011, now: 900),
+                .claimed(preemptedPID: nil),
+                "a pre-reboot lease is stale"
+            )
+            t.expect(signalled.isEmpty, "a pre-reboot pid is never signalled")
+
+            // Ownership-aware release.
+            seed(oldPID, priority: 1, hold: false, startedAt: 510)
+            coordinator.release(myPID: 1009)
+            t.expect(
+                FileManager.default.fileExists(atPath: leaseURL.path),
+                "release never deletes another process's lease"
+            )
+            seed(1009, priority: 1, hold: false, startedAt: 510)
+            coordinator.release(myPID: 1009)
+            t.expect(
+                !FileManager.default.fileExists(atPath: leaseURL.path),
+                "release removes our own lease"
+            )
+
+            // Pre-reboot sweep.
+            seed(deadPID, priority: 1, hold: false, startedAt: 500)
+            t.expect(coordinator.cleanStale(now: 510), "a dead lease is reported stale")
+            t.expect(!FileManager.default.fileExists(atPath: leaseURL.path), "the dead lease is removed")
+
+            seed(oldPID, priority: 1, hold: false, startedAt: 510)
+            t.expect(!coordinator.cleanStale(now: 520), "a live lease is preserved")
+            t.expect(FileManager.default.fileExists(atPath: leaseURL.path), "the live lease is still there")
+
+            seed(deadPID, priority: 1, hold: false, startedAt: 500)
+            t.expect(coordinator.cleanStale(dryRun: true, now: 510), "a dry run reports the stale lease")
+            t.expect(FileManager.default.fileExists(atPath: leaseURL.path), "a dry run removes nothing")
+
+            try? FileManager.default.removeItem(at: leaseURL)
+            t.expect(!coordinator.cleanStale(now: 520), "an absent lease is not stale")
+            t.expect(!FileManager.default.fileExists(atPath: leaseURL.path), "probing writes nothing")
+        },
+
+        TestCase("displayGeometryLowPowerMode") { t in
+            t.expect(OverlayEtiquette.isLowPowerMode(systemLowPower: true, environment: [:]), "system Low Power Mode is respected")
+            t.expect(!OverlayEtiquette.isLowPowerMode(systemLowPower: false, environment: [:]), "normal power is respected")
+            t.expect(
+                OverlayEtiquette.isLowPowerMode(systemLowPower: false, environment: ["AGENT_LUME_LOW_POWER": "1"]),
+                "the env override forces low power on"
+            )
+            t.expect(
+                !OverlayEtiquette.isLowPowerMode(systemLowPower: true, environment: ["AGENT_LUME_LOW_POWER": "0"]),
+                "the env override forces low power off"
+            )
+            t.expect(
+                OverlayEtiquette.isLowPowerMode(systemLowPower: true, environment: ["AGENT_LUME_LOW_POWER": "junk"]),
+                "an unrecognised env value falls back to the system"
+            )
+
+            func profile(_ lowPowerMode: Bool) -> DisplayProfile {
+                DisplayProfile.resolve(
+                    frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                    backingScaleFactor: 2,
+                    safeAreaTop: 37,
+                    auxiliaryTopLeft: CGRect(x: 0, y: 945, width: 656, height: 37),
+                    auxiliaryTopRight: CGRect(x: 856, y: 945, width: 656, height: 37),
+                    isBuiltin: true,
+                    maxEDR: 16.0,
+                    maxFramesPerSecond: 120,
+                    lowPowerMode: lowPowerMode
+                )
+            }
+
+            let low = profile(true)
+            t.equal(low.edrHeadroom, 1.0, "low power stays SDR")
+            t.expect(!low.usesEDR, "low power never lifts the EDR headroom")
+            t.equal(low.maxFramesPerSecond, 60, "low power caps the frame rate at 60")
+
+            let normal = profile(false)
+            t.equal(normal.edrHeadroom, DisplayProfile.maxEDRHeadroom, "normal power keeps the EDR headroom")
+            t.expect(normal.usesEDR, "normal power uses the EDR pipeline")
+            t.equal(normal.maxFramesPerSecond, 120, "normal power keeps ProMotion")
+            t.equal(normal.notch, low.notch, "the overlay geometry is unchanged by power state")
+        },
+
+        TestCase("delegationFilterHermesOrchestratorAndChildContext") { t in
+            let hermesSession = ["HERMES_SESSION_ID": "local-123"]
+            t.equal(
+                DelegationFilter.outerOrchestrator(environment: hermesSession),
+                "hermes",
+                "HERMES_SESSION_ID names Hermes as the orchestrator"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "claude", sourceAgent: "claude", environment: hermesSession),
+                "calm:delegated-by-hermes",
+                "Claude inside Hermes is muted in calm mode"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "codex", sourceAgent: "codex", environment: hermesSession),
+                "calm:delegated-by-hermes",
+                "Codex inside Hermes is muted in calm mode"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: hermesSession),
+                "the outer Hermes session still glows"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "error", sourceAgent: "hermes", environment: hermesSession),
+                "the outer Hermes error still glows"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "approval", sourceAgent: "claude", environment: hermesSession),
+                "approvals break through a Hermes parent"
+            )
+
+            let nestedInAntigravity = ["ANTIGRAVITY_AGENT": "1", "HERMES_SESSION_ID": "local-123"]
+            t.equal(
+                DelegationFilter.outerOrchestrator(environment: nestedInAntigravity),
+                "antigravity",
+                "Antigravity outranks Hermes when both are inherited"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: nestedInAntigravity),
+                "calm:delegated-by-antigravity",
+                "Hermes inside Antigravity is a delegated child"
+            )
+
+            let childContext = ["HERMES_DELEGATED_CHILD_CONTEXT": "1"]
+            t.expect(
+                DelegationFilter.isNestedSubagent(environment: childContext),
+                "HERMES_DELEGATED_CHILD_CONTEXT marks a nested subagent"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: childContext),
+                "calm:nested-subagent",
+                "a delegated Hermes child is muted in calm mode"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .lively, preset: "hermes", sourceAgent: "hermes", environment: childContext),
+                "lively mode glows for delegated children"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "approval", sourceAgent: "hermes", environment: childContext),
+                "a nested child's approval still breaks through"
+            )
+        },
+
+        TestCase("setupDetectsDualInstalledBinaries") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+
+            func makeExecutable(_ relative: String, _ body: String) -> String {
+                let url = home.appendingPathComponent(relative)
+                try? FileManager.default.createDirectory(
+                    at: url.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                try? body.write(to: url, atomically: true, encoding: .utf8)
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: NSNumber(value: 0o755)],
+                    ofItemAtPath: url.path
+                )
+                return url.path
+            }
+
+            let local = makeExecutable("local/agent-lume", "#!/bin/sh\nexit 0\n")
+            let brew = makeExecutable("brew/agent-lume", "#!/bin/sh\nsleep 1\n")
+
+            t.equal(
+                SetupManager.otherInstalledBinaries(activeBinaryPath: local, homeDir: home, candidates: [local, brew]),
+                [brew],
+                "a second distinct executable is reported"
+            )
+
+            // A symlink to the active binary is the same install, not a duplicate.
+            let linkURL = home.appendingPathComponent("link/agent-lume")
+            try? FileManager.default.createDirectory(
+                at: linkURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? FileManager.default.createSymbolicLink(atPath: linkURL.path, withDestinationPath: brew)
+            t.equal(
+                SetupManager.otherInstalledBinaries(activeBinaryPath: brew, homeDir: home, candidates: [linkURL.path, brew]),
+                [],
+                "a symlink to the same binary is not a duplicate"
+            )
+
+            // Two links to the same target collapse into one report.
+            let secondLink = home.appendingPathComponent("link2/agent-lume")
+            try? FileManager.default.createDirectory(
+                at: secondLink.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? FileManager.default.createSymbolicLink(atPath: secondLink.path, withDestinationPath: brew)
+            t.equal(
+                SetupManager.otherInstalledBinaries(activeBinaryPath: local, homeDir: home, candidates: [linkURL.path, secondLink.path]),
+                [linkURL.path],
+                "duplicate targets are reported once"
+            )
+
+            // Non-executable and missing candidates are ignored.
+            let plain = home.appendingPathComponent("plain/agent-lume")
+            try? FileManager.default.createDirectory(
+                at: plain.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            try? "not a program\n".write(to: plain, atomically: true, encoding: .utf8)
+            t.equal(
+                SetupManager.otherInstalledBinaries(activeBinaryPath: local, homeDir: home, candidates: [plain.path]),
+                [],
+                "a non-executable file is ignored"
+            )
+            t.equal(
+                SetupManager.otherInstalledBinaries(
+                    activeBinaryPath: local,
+                    homeDir: home,
+                    candidates: [home.appendingPathComponent("gone/agent-lume").path]
+                ),
+                [],
+                "a missing candidate is ignored"
+            )
+
+            t.equal(
+                SetupManager.standardBinaryCandidates(homeDir: home),
+                [
+                    home.appendingPathComponent(".local/bin/agent-lume").path,
+                    "/opt/homebrew/bin/agent-lume",
+                    "/usr/local/bin/agent-lume",
+                ],
+                "standard candidates cover curl and both Homebrew prefixes"
+            )
+
+            // Detection is strictly read-only.
+            let before = try? Data(contentsOf: URL(fileURLWithPath: brew))
+            _ = SetupManager.otherInstalledBinaries(activeBinaryPath: local, homeDir: home)
+            t.equal(try? Data(contentsOf: URL(fileURLWithPath: brew)), before, "detection mutates nothing")
+        },
+
+        TestCase("runnerYieldsToHigherPriorityActiveAura") { t in
+            let dir = makeTempDir("runner-yield")
+            defer { removeTempDir(dir) }
+
+            // A real, live child stands in for the other aura's PID. A live --hold
+            // is yielded to (never signalled), and the child belongs to this test.
+            let child = Process()
+            child.executableURL = URL(fileURLWithPath: "/bin/sleep")
+            child.arguments = ["10"]
+            do {
+                try child.run()
+            } catch {
+                t.expect(false, "could not start the stand-in process")
+                return
+            }
+            defer { if child.isRunning { child.terminate() } }
+
+            let lease = ActiveAuraLease(
+                pid: child.processIdentifier,
+                priority: AuraCoordinator.priority(for: "claude", hold: true),
+                isHold: true,
+                startedAt: Date().timeIntervalSince1970
+            )
+            let leaseURL = dir.appendingPathComponent(AuraCoordinator.fileName)
+            do {
+                try JSONEncoder().encode(lease).write(to: leaseURL, options: .atomic)
+            } catch {
+                t.expect(false, "could not seed the live hold lease")
+                return
+            }
+            t.expect(FileManager.default.fileExists(atPath: leaseURL.path), "the live hold lease is seeded")
+
+            var yieldCount = 0
+            var drawCount = 0
+            var deferred = false
+            let present = MockPresence(snapshotValue: PresenceSnapshot(
+                isScreenLocked: false,
+                isDisplayAsleep: false,
+                isOnConsole: true,
+                idleSeconds: 0
+            ))
+            let runner = Runner(
+                config: .defaultConfig,
+                presenceProvider: present,
+                stateDir: dir,
+                onDefer: { _ in deferred = true },
+                onYield: { yieldCount += 1 },
+                onDraw: { _ in drawCount += 1 }
+            )
+
+            guard let preset = Preset.builtin("approval") else { t.expect(false, "approval preset missing"); return }
+            let request = PulseRequest(preset: preset, detach: false, display: .main, revisit: false)
+
+            t.equal(runner.execute(request), 0, "a yielded glow still exits 0")
+            t.equal(yieldCount, 1, "the runner yields to a live hold")
+            t.equal(drawCount, 0, "nothing is drawn when yielding")
+            t.expect(!deferred, "yielding is not deferral")
+            t.expect(FileManager.default.fileExists(atPath: leaseURL.path), "the hold lease is never deleted")
+
+            // A recycled pid is claimed from but never signalled: the owner name
+            // recorded in the lease no longer matches the process holding the pid.
+            let recycled = ActiveAuraLease(
+                pid: child.processIdentifier,
+                priority: AuraCoordinator.priority(for: "claude", hold: true),
+                isHold: true,
+                startedAt: Date().timeIntervalSince1970,
+                uptimeAtStart: ProcessInfo.processInfo.systemUptime,
+                ownerCommand: "agent-lume"
+            )
+            do {
+                try JSONEncoder().encode(recycled).write(to: leaseURL, options: .atomic)
+            } catch {
+                t.expect(false, "could not seed the recycled-pid lease")
+            }
+            let takeOver = PulseRequest(preset: preset, detach: false, hold: true, display: .main, revisit: false)
+            t.equal(runner.execute(takeOver), 0, "a take-over from a recycled pid exits 0")
+            t.equal(drawCount, 1, "the incoming hold paints")
+            t.equal(yieldCount, 1, "a take-over is not a yield")
+            t.expect(child.isRunning, "a recycled pid owned by another program is never signalled")
+
+            // Once the hold is gone the same request draws normally.
+            child.terminate()
+            child.waitUntilExit()
+            t.equal(runner.execute(request), 0, "the same glow exits 0 after the hold ends")
+            t.equal(drawCount, 2, "the glow draws once the hold is gone")
+            t.equal(yieldCount, 1, "no second yield")
+            t.expect(!FileManager.default.fileExists(atPath: leaseURL.path), "the claimed lease is released again")
+        },
     ]
 
     private static func createHermesTestDB(at url: URL, rows: [(String, String, String?)]) -> Bool {

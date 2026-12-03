@@ -99,7 +99,8 @@ public struct DisplayProfile: Equatable {
         isBuiltin: Bool,
         maxEDR: CGFloat,
         maxFramesPerSecond: Int,
-        forceSDR: Bool = false
+        forceSDR: Bool = false,
+        lowPowerMode: Bool = false
     ) -> DisplayProfile {
         let scale: CGFloat = max(1.0, backingScaleFactor.isFinite ? backingScaleFactor : 1.0)
         let widthPx: CGFloat = max(1.0, frame.width * scale)
@@ -127,7 +128,7 @@ public struct DisplayProfile: Equatable {
         }
 
         let edrHeadroom: Float
-        if forceSDR || !maxEDR.isFinite || maxEDR <= edrActivationThreshold {
+        if forceSDR || lowPowerMode || !maxEDR.isFinite || maxEDR <= edrActivationThreshold {
             edrHeadroom = 1.0
         } else {
             edrHeadroom = min(Float(maxEDR), maxEDRHeadroom)
@@ -146,7 +147,7 @@ public struct DisplayProfile: Equatable {
             cornerRadiusPx: cornerRadiusPx,
             notch: notch,
             edrHeadroom: edrHeadroom,
-            maxFramesPerSecond: clampedFPS
+            maxFramesPerSecond: lowPowerMode ? min(clampedFPS, 60) : clampedFPS
         )
     }
 
@@ -219,7 +220,8 @@ public struct DisplayProfile: Equatable {
             isBuiltin: isBuiltin,
             maxEDR: screen.maximumPotentialExtendedDynamicRangeColorComponentValue,
             maxFramesPerSecond: screen.maximumFramesPerSecond,
-            forceSDR: forceSDR
+            forceSDR: forceSDR,
+            lowPowerMode: OverlayEtiquette.liveLowPowerMode(environment: environment)
         )
     }
 
@@ -308,6 +310,29 @@ public enum OverlayEtiquette {
     ) -> Bool {
         shouldReduceMotion(
             systemReduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
+            environment: environment
+        )
+    }
+
+    /// Pure Low Power Mode resolver. `AGENT_LUME_LOW_POWER=1` forces true,
+    /// `"0"` forces false, otherwise the system value wins.
+    public static func isLowPowerMode(
+        systemLowPower: Bool,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        switch environment["AGENT_LUME_LOW_POWER"] {
+        case "1": return true
+        case "0": return false
+        default: return systemLowPower
+        }
+    }
+
+    /// Live adapter reading `ProcessInfo.processInfo.isLowPowerModeEnabled`.
+    public static func liveLowPowerMode(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> Bool {
+        isLowPowerMode(
+            systemLowPower: ProcessInfo.processInfo.isLowPowerModeEnabled,
             environment: environment
         )
     }

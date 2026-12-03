@@ -147,6 +147,7 @@ public struct BootReport: Equatable {
     public var skippedAgents: [SetupAgent]
     public var cleanedStaleAwakePID: Bool
     public var cleanedExpiredAwakeStore: Bool
+    public var cleanedStaleActiveAura: Bool
     public var pendingRevisitCount: Int
     public var startedRevisitWatcher: Bool
 
@@ -156,6 +157,7 @@ public struct BootReport: Equatable {
         skippedAgents: [SetupAgent] = [],
         cleanedStaleAwakePID: Bool = false,
         cleanedExpiredAwakeStore: Bool = false,
+        cleanedStaleActiveAura: Bool = false,
         pendingRevisitCount: Int = 0,
         startedRevisitWatcher: Bool = false
     ) {
@@ -164,6 +166,7 @@ public struct BootReport: Equatable {
         self.skippedAgents = skippedAgents
         self.cleanedStaleAwakePID = cleanedStaleAwakePID
         self.cleanedExpiredAwakeStore = cleanedExpiredAwakeStore
+        self.cleanedStaleActiveAura = cleanedStaleActiveAura
         self.pendingRevisitCount = pendingRevisitCount
         self.startedRevisitWatcher = startedRevisitWatcher
     }
@@ -225,6 +228,10 @@ public struct BootRunner {
         }
 
         cleanStaleAwakeState(now: now, report: &report)
+        // A pre-reboot `active.json` names a dead aura owner; sweep it so the
+        // first glow after login is never yielded to a ghost.
+        report.cleanedStaleActiveAura = AuraCoordinator(directory: stateDir)
+            .cleanStale(dryRun: dryRun, now: now)
         resumePendingRevisit(now: now, report: &report)
         return report
     }

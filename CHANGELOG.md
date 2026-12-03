@@ -3,6 +3,42 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [1.3.2]
+
+### Added
+
+- **Cross-process overlap handoff (`AuraCoordinator.swift`).** Coordinates
+  overlapping detached glows via a short-locked `~/.cache/agent-lume/active.json`
+  lease with priority rules (`--hold` > `approval` > `error` > completion),
+  sleep-safe `systemUptime` staleness checks, and `sysctl` `p_comm` recycled-PID
+  protection. Routine completions yield to live holds/approvals; equal-or-higher
+  priority glows smoothly preempt the outgoing aura with a 140 ms fast-fade
+  instead of stacking full-screen windows.
+- **Mid-`--hold` display hot-plug rebuild (`MetalAura.swift`).** Observes
+  `NSApplication.didChangeScreenParametersNotification` during `--hold` and
+  seamlessly rebuilds overlay windows, `CAMetalLayer`s, and `CADisplayLink`s
+  when monitors are attached, detached, or rescaled—preserving hold timing and
+  `SIGUSR1`/`SIGTERM` handling.
+- **Automatic macOS Low Power Mode citizenship (`DisplayGeometry.swift`,
+  `MetalAura.swift`).** When macOS Low Power Mode is active (or
+  `AGENT_LUME_LOW_POWER=1`), drops float16 XDR boost back to SDR and caps
+  `CADisplayLink` to 30–60 Hz automatically.
+- **Dual-install notice (`Setup.swift`).** `agent-lume setup` now notes when a
+  second distinct `agent-lume` binary exists in another standard location
+  (`~/.local/bin`, `/opt/homebrew/bin`, `/usr/local/bin`) without modifying it.
+
+### Fixed
+
+- **`--hold` revisit bypass (`Runner.swift`).** Live `--hold` auras now bypass
+  `revisit` deferral (matching `calm` mode) so hands-free biometric/confirmation
+  sheets never get deferred after 180 s of HID idle.
+- **Hermes-as-orchestrator delegation symmetry (`HookPayload.swift`).** Added
+  `HERMES_SESSION_ID` to `DelegationFilter.outerOrchestrator` (after
+  Antigravity/Claude/Codex/Cursor) and `HERMES_DELEGATED_CHILD_CONTEXT` to
+  `isNestedSubagent`.
+- **Stale `active.json` login sweep (`LoginAgent.swift`).** `agent-lume boot`
+  sweeps dead or recycled-PID aura leases alongside stale `awake` state.
+
 ## [1.3.1]
 
 ### Added

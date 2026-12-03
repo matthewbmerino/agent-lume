@@ -49,6 +49,7 @@ enum MetalBorderAura {
         let notchVector: SIMD4<Float>
         let edrHeadroom: Float
         let colorCount: Int32
+        let maxFramesPerSecond: Int
     }
 
     // MARK: - Shader
@@ -280,70 +281,86 @@ enum MetalBorderAura {
 
         let selected = DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display)
             .filter { $0.frame.width > 1 && $0.frame.height > 1 }
-            .map { ($0, DisplayProfile.from(screen: $0)) }
 
         guard !selected.isEmpty else {
             PulseLog.warn("metal: no drawable screens; falling back to aurora")
             return false
         }
 
-        // Float16 EDR pipeline is only ever compiled for EDR-capable hardware.
-        var edrPipeline: MTLRenderPipelineState?
-        if selected.contains(where: { $0.1.usesEDR }) {
-            do {
-                let desc = MTLRenderPipelineDescriptor()
-                desc.vertexFunction = vert
-                desc.fragmentFunction = frag
-                desc.colorAttachments[0].pixelFormat = .rgba16Float
-                edrPipeline = try device.makeRenderPipelineState(descriptor: desc)
-            } catch {
-                PulseLog.warn("metal: EDR pipeline unavailable (\(error.localizedDescription)); staying SDR")
-                edrPipeline = nil
-            }
-        }
-
         let reduceMotion = OverlayEtiquette.liveReduceMotion()
+        let lowPowerMode = OverlayEtiquette.liveLowPowerMode()
         let sharingType = OverlayEtiquette.windowSharingType()
+        let colorCount = Int32(min(palette.count, 8))
 
-        var items: [RenderItem] = []
-        for (screen, profile) in selected {
-            let frame = screen.frame
-            let useEDR = profile.usesEDR && edrPipeline != nil
-            let pipeline = useEDR ? (edrPipeline ?? sdrPipeline) : sdrPipeline
+        // Float16 EDR pipeline is only ever compiled for EDR-capable hardware.
+        // It is compiled lazily so a display hot-plugged mid-`--hold` can pull it
+        // in, and reused on every rebuild.
+        var edrPipeline: MTLRenderPipelineState?
 
-            let window = makeOverlayWindow(frame: frame, sharingType: sharingType)
-            let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
-            let metalLayer = CAMetalLayer()
-            metalLayer.device = device
-            metalLayer.pixelFormat = useEDR ? .rgba16Float : .bgra8Unorm
-            metalLayer.wantsExtendedDynamicRangeContent = useEDR
-            if useEDR {
-                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+        /// Resolves screens and builds one overlay surface per display. Called
+        /// once up front and again after a mid-`--hold` display change.
+        let buildItems: () -> [RenderItem] = {
+            let screens = DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display)
+                .filter { $0.frame.width > 1 && $0.frame.height > 1 }
+            let profiles = screens.map { ($0, DisplayProfile.from(screen: $0)) }
+
+            if edrPipeline == nil, profiles.contains(where: { $0.1.usesEDR }) {
+                do {
+                    let desc = MTLRenderPipelineDescriptor()
+                    desc.vertexFunction = vert
+                    desc.fragmentFunction = frag
+                    desc.colorAttachments[0].pixelFormat = .rgba16Float
+                    edrPipeline = try device.makeRenderPipelineState(descriptor: desc)
+                } catch {
+                    PulseLog.warn("metal: EDR pipeline unavailable (\(error.localizedDescription)); staying SDR")
+                    edrPipeline = nil
+                }
             }
-            metalLayer.displaySyncEnabled = true
-            metalLayer.presentsWithTransaction = false
-            metalLayer.framebufferOnly = true
-            metalLayer.isOpaque = false
-            metalLayer.backgroundColor = NSColor.clear.cgColor
-            metalLayer.contentsScale = profile.backingScaleFactor
-            metalLayer.frame = view.bounds
-            metalLayer.drawableSize = profile.resolutionPx
 
-            view.wantsLayer = true
-            view.layer = metalLayer
-            window.contentView = view
-            window.orderFrontRegardless()
+            var built: [RenderItem] = []
+            for (screen, profile) in profiles {
+                let frame = screen.frame
+                let useEDR = profile.usesEDR && edrPipeline != nil
+                let pipeline = useEDR ? (edrPipeline ?? sdrPipeline) : sdrPipeline
 
-            items.append(RenderItem(
-                window: window,
-                layer: metalLayer,
-                pipeline: pipeline,
-                cornerRadiusPx: profile.cornerRadiusPx,
-                notchVector: profile.notch.uniformVector,
-                edrHeadroom: useEDR ? profile.edrHeadroom : 1.0,
-                colorCount: Int32(min(palette.count, 8))
-            ))
+                let window = makeOverlayWindow(frame: frame, sharingType: sharingType)
+                let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+                let metalLayer = CAMetalLayer()
+                metalLayer.device = device
+                metalLayer.pixelFormat = useEDR ? .rgba16Float : .bgra8Unorm
+                metalLayer.wantsExtendedDynamicRangeContent = useEDR
+                if useEDR {
+                    metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+                }
+                metalLayer.displaySyncEnabled = true
+                metalLayer.presentsWithTransaction = false
+                metalLayer.framebufferOnly = true
+                metalLayer.isOpaque = false
+                metalLayer.backgroundColor = NSColor.clear.cgColor
+                metalLayer.contentsScale = profile.backingScaleFactor
+                metalLayer.frame = view.bounds
+                metalLayer.drawableSize = profile.resolutionPx
+
+                view.wantsLayer = true
+                view.layer = metalLayer
+                window.contentView = view
+                window.orderFrontRegardless()
+
+                built.append(RenderItem(
+                    window: window,
+                    layer: metalLayer,
+                    pipeline: pipeline,
+                    cornerRadiusPx: profile.cornerRadiusPx,
+                    notchVector: profile.notch.uniformVector,
+                    edrHeadroom: useEDR ? profile.edrHeadroom : 1.0,
+                    colorCount: colorCount,
+                    maxFramesPerSecond: lowPowerMode ? min(profile.maxFramesPerSecond, 60) : profile.maxFramesPerSecond
+                ))
+            }
+            return built
         }
+
+        let items = buildItems()
 
         guard !items.isEmpty else {
             PulseLog.warn("metal: no drawable screens; falling back to aurora")
@@ -372,7 +389,7 @@ enum MetalBorderAura {
 
         let duration = max(1.0, Double(options.durationMs) / 1000.0)
         let loopDuration: TimeInterval = options.hold ? 180.0 : (duration + 0.04)
-        let maxFPS = selected.map { $0.1.maxFramesPerSecond }.max() ?? 60
+        let maxFPS = items.map { $0.maxFramesPerSecond }.max() ?? 60
 
         let loop = RenderLoop(
             items: items,
@@ -382,15 +399,35 @@ enum MetalBorderAura {
             shaderDuration: options.hold ? -1.0 : Float(duration),
             fadeOutOnCancel: options.hold,
             reduceMotion: reduceMotion,
-            colorCount: Int32(min(palette.count, 8)),
+            lowPowerMode: lowPowerMode,
+            colorCount: colorCount,
             palette: { mix in
                 let mixT = max(Float(0), min(Float(1), mix))
                 guard mixT > 0 else { return padded }
                 return (0..<8).map { idx in
                     padded[idx] + (approvedPadded[idx] - padded[idx]) * mixT
                 }
-            }
+            },
+            rebuildItems: options.hold ? buildItems : nil
         )
+
+        // A display hot-plug during a long `--hold` must rebuild surfaces without
+        // touching hold state. The observer is removed on the way out, always.
+        var screenObserver: NSObjectProtocol?
+        if options.hold {
+            screenObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak loop] _ in
+                loop?.markNeedsRebuild()
+            }
+        }
+        defer {
+            if let screenObserver {
+                NotificationCenter.default.removeObserver(screenObserver)
+            }
+        }
 
         if #available(macOS 14.0, *) {
             loop.begin()
@@ -402,13 +439,9 @@ enum MetalBorderAura {
             loop.runLegacy(maxFramesPerSecond: maxFPS)
         }
         loop.stop()
-
-        for item in items {
-            item.window.alphaValue = 0
-            item.window.orderOut(nil)
-            item.window.contentView = nil
-            item.window.close()
-        }
+        // Always tear down the *current* surfaces: a hot-plug rebuild replaced
+        // `loop.items`, so an initial local array would close stale windows.
+        loop.closeAllWindows()
         return true
     }
 
@@ -424,19 +457,24 @@ enum MetalBorderAura {
             var done: Bool
         }
 
-        let items: [RenderItem]
+        var items: [RenderItem]
         let queue: MTLCommandQueue
         let startTime: CFTimeInterval
         let loopDuration: TimeInterval
         let shaderDuration: Float
         let fadeOutOnCancel: Bool
         let reduceMotion: Bool
+        let lowPowerMode: Bool
         let colorCount: Int32
         let palette: (Float) -> [SIMD4<Float>]
+        /// Rebuilds the surfaces after a display hot-plug (`--hold` only).
+        let rebuildItems: (() -> [RenderItem])?
 
         private var fadeStart: CFTimeInterval?
         private var approved = false
         private(set) var isFinished = false
+        /// Set by the main-thread screen-parameters observer, consumed by the ticks.
+        private var needsRebuild = false
 
         private var watchdog: Timer?
         /// Keeps display-link targets alive for the loop's lifetime (macOS 14+).
@@ -455,8 +493,10 @@ enum MetalBorderAura {
             shaderDuration: Float,
             fadeOutOnCancel: Bool,
             reduceMotion: Bool,
+            lowPowerMode: Bool,
             colorCount: Int32,
-            palette: @escaping (Float) -> [SIMD4<Float>]
+            palette: @escaping (Float) -> [SIMD4<Float>],
+            rebuildItems: (() -> [RenderItem])? = nil
         ) {
             self.items = items
             self.queue = queue
@@ -465,8 +505,10 @@ enum MetalBorderAura {
             self.shaderDuration = shaderDuration
             self.fadeOutOnCancel = fadeOutOnCancel
             self.reduceMotion = reduceMotion
+            self.lowPowerMode = lowPowerMode
             self.colorCount = colorCount
             self.palette = palette
+            self.rebuildItems = rebuildItems
         }
 
         deinit {
@@ -475,20 +517,7 @@ enum MetalBorderAura {
 
         func begin() {
             if #available(macOS 14.0, *) {
-                var links: [CADisplayLink] = []
-                for index in items.indices {
-                    let target = DisplayLinkTarget(loop: self, index: index)
-                    let link = items[index].window.displayLink(
-                        target: target,
-                        selector: #selector(DisplayLinkTarget.onFrame(_:))
-                    )
-                    link.add(to: .main, forMode: .common)
-                    links.append(link)
-                    linkTargets.append(target)
-                }
-                teardownLinks = { [links] in
-                    for link in links { link.invalidate() }
-                }
+                attachLinks()
             }
 
             let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
@@ -512,11 +541,77 @@ enum MetalBorderAura {
             linkTargets.removeAll()
         }
 
+        /// Asked (on the main thread) to rebuild every surface after a display change.
+        func markNeedsRebuild() {
+            needsRebuild = true
+        }
+
+        /// Closes every live surface, using the current (possibly rebuilt) set.
+        func closeAllWindows() {
+            for item in items {
+                item.window.alphaValue = 0
+                item.window.orderOut(nil)
+                item.window.contentView = nil
+                item.window.close()
+            }
+            items = []
+        }
+
+        @available(macOS 14.0, *)
+        private func attachLinks() {
+            var links: [CADisplayLink] = []
+            for index in items.indices {
+                let target = DisplayLinkTarget(loop: self, index: index)
+                let link = items[index].window.displayLink(
+                    target: target,
+                    selector: #selector(DisplayLinkTarget.onFrame(_:))
+                )
+                if lowPowerMode {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                }
+                link.add(to: .main, forMode: .common)
+                links.append(link)
+                linkTargets.append(target)
+            }
+            teardownLinks = {
+                for link in links { link.invalidate() }
+            }
+        }
+
+        /// Swaps in freshly built surfaces. Hold state (`startTime`, `CancelFlag`,
+        /// fade timing) is untouched; on a fully disconnected display set the new
+        /// surface list is simply empty and the watchdog still ends the loop.
+        private func rebuildIfNeeded() {
+            guard needsRebuild else { return }
+            needsRebuild = false
+            guard let rebuildItems else { return }
+
+            teardownLinks?()
+            teardownLinks = nil
+            linkTargets.removeAll()
+
+            for item in items {
+                item.window.alphaValue = 0
+                item.window.orderOut(nil)
+                item.window.contentView = nil
+                item.window.close()
+            }
+
+            items = rebuildItems()
+            if #available(macOS 14.0, *) {
+                attachLinks()
+            }
+            // Force the watchdog to re-arm: with no surfaces there are no
+            // display-link frames to prove the loop is alive.
+            lastFrameTime = 0
+        }
+
         /// Safety net: always enforces the hard deadline, and only renders when the
         /// display links have gone quiet (asleep/disconnected panel, or no link at
         /// all). A healthy display never sees duplicated frames from this path.
         @discardableResult
         func watchdogTick(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            rebuildIfNeeded()
             guard !isFinished else { return true }
             if now - startTime >= loopDuration + 1.5 {
                 isFinished = true
@@ -531,6 +626,7 @@ enum MetalBorderAura {
 
         @discardableResult
         func tick(surfaceIndex: Int, now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            rebuildIfNeeded()
             guard !isFinished else { return true }
             lastFrameTime = now
             let phase = phase(at: now)
@@ -543,6 +639,7 @@ enum MetalBorderAura {
 
         @discardableResult
         func tickAll(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            rebuildIfNeeded()
             guard !isFinished else { return true }
             lastFrameTime = now
             let phase = phase(at: now)
@@ -555,7 +652,8 @@ enum MetalBorderAura {
 
         /// Runs the macOS 13 run-loop fallback at the display's native ceiling.
         func runLegacy(maxFramesPerSecond: Int) {
-            let interval = 1.0 / Double(max(60, maxFramesPerSecond))
+            let ceiling = lowPowerMode ? min(maxFramesPerSecond, 60) : maxFramesPerSecond
+            let interval = 1.0 / Double(max(60, ceiling))
             while !isFinished {
                 tickAll()
                 RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(interval))
@@ -571,7 +669,18 @@ enum MetalBorderAura {
             }
 
             guard fadeOutOnCancel else {
-                let expired = CancelFlag.shared.isCancelled || (now - startTime) >= loopDuration
+                // Transient glow. A preemption (SIGTERM from a higher-priority aura)
+                // dissolves crisply over 140 ms instead of snapping off.
+                if let fadeStart {
+                    let elapsed = max(0, now - fadeStart)
+                    let fade = 1.0 - MetalBorderAura.smoothstep(0.0, 0.14, elapsed)
+                    return Phase(mix: 0, alpha: CGFloat(max(0, fade)), done: elapsed >= 0.14)
+                }
+                if CancelFlag.shared.isCancelled {
+                    self.fadeStart = now
+                    return Phase(mix: 0, alpha: 1, done: false)
+                }
+                let expired = (now - startTime) >= loopDuration
                 return Phase(mix: 0, alpha: 1, done: expired)
             }
 

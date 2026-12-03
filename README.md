@@ -141,7 +141,7 @@ agent-lume notify --agent custom --colors '#FF9F0A,#FFD60A' --duration 2600
 
 ## How it works
 
-A borderless, click-through window on each display holds a full-screen `CAMetalLayer`. A fragment shader traces the display's rounded bezel—flowing smoothly around the MacBook camera notch on notched panels—samples the palette around the perimeter, and paints a moving caustic ribbon with a rim light. On Liquid Retina XDR and other EDR displays it renders in `extendedLinearDisplayP3` float16 with a restrained specular lift; on SDR monitors it stays in standard sRGB. Each display is paced to its own native refresh rate via `CADisplayLink` (up to 120 Hz on ProMotion), respects macOS Reduce Motion, stays hidden from screen shares (`sharingType = .none`), never takes focus, and closes itself. If Metal is unavailable, the same palette is drawn with CoreAnimation instead.
+A borderless, click-through window on each display holds a full-screen `CAMetalLayer`. A fragment shader traces the display's rounded bezel—flowing smoothly around the MacBook camera notch on notched panels—samples the palette around the perimeter, and paints a moving caustic ribbon with a rim light. On Liquid Retina XDR and other EDR displays it renders in `extendedLinearDisplayP3` float16 with a restrained specular lift; on SDR monitors (or in macOS Low Power Mode) it stays in standard sRGB. Each display is paced to its own native refresh rate via `CADisplayLink` (up to 120 Hz on ProMotion, capped to 60 Hz in Low Power Mode), coordinates overlapping glows smoothly without stacking windows, respects macOS Reduce Motion, stays hidden from screen shares (`sharingType = .none`), never takes focus, and closes itself. If Metal is unavailable, the same palette is drawn with CoreAnimation instead.
 
 ## Configuration
 
@@ -163,7 +163,7 @@ Configs written by v1.1.0 keep working untouched.
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 71 cases, 990 assertions
+./scripts/test.sh              # 77 cases, 1078 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 

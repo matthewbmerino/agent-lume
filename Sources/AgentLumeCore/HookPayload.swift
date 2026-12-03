@@ -150,6 +150,11 @@ public enum DelegationFilter {
         if hasValue(environment["CURSOR_AGENT"]) {
             return "grok"
         }
+        // Hermes itself orchestrates delegated agents (subagents, oneshots, cron);
+        // it is consulted last so a real outer orchestrator still wins.
+        if hasValue(environment["HERMES_SESSION_ID"]) {
+            return "hermes"
+        }
         return nil
     }
 
@@ -158,7 +163,9 @@ public enum DelegationFilter {
         environment: [String: String] = ProcessInfo.processInfo.environment,
         payload: Data? = nil
     ) -> Bool {
-        if hasValue(environment["HERMES_PARENT_SESSION_ID"]) || hasValue(environment["HERMES_DELEGATED"]) {
+        if hasValue(environment["HERMES_PARENT_SESSION_ID"])
+            || hasValue(environment["HERMES_DELEGATED"])
+            || hasValue(environment["HERMES_DELEGATED_CHILD_CONTEXT"]) {
             return true
         }
         if let metaText = environment["ANTIGRAVITY_SOURCE_METADATA"],

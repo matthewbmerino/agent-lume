@@ -30,6 +30,7 @@ CORE_SOURCES=(
   "$ROOT/Sources/AgentLumeCore/Setup.swift"
   "$ROOT/Sources/AgentLumeCore/Presence.swift"
   "$ROOT/Sources/AgentLumeCore/Awake.swift"
+  "$ROOT/Sources/AgentLumeCore/AuraCoordinator.swift"
   "$ROOT/Sources/AgentLumeCore/LoginAgent.swift"
   "$ROOT/Sources/AgentLumeCore/Runner.swift"
 )

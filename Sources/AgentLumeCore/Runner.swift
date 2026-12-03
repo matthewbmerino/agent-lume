@@ -682,6 +682,11 @@ public struct Runner {
     public var onDefer: ((PendingAura) -> Void)?
     /// Test seam: called when calm mode suppresses a delegated/subagent glow.
     public var onSuppress: ((String) -> Void)?
+    /// Test seam: called when a higher-priority (or live `--hold`) aura owns the
+    /// screen, so overlap yielding can be asserted without drawing.
+    public var onYield: (() -> Void)?
+    /// Test seam: replaces the on-screen aura so the draw path stays hermetic.
+    public var onDraw: ((PulseRequest) -> Void)?
 
     public init(
         config: PulseConfig = .defaultConfig,
@@ -689,7 +694,9 @@ public struct Runner {
         stateDir: URL = StateDirectory.defaultURL(),
         environment: [String: String] = ProcessInfo.processInfo.environment,
         onDefer: ((PendingAura) -> Void)? = nil,
-        onSuppress: ((String) -> Void)? = nil
+        onSuppress: ((String) -> Void)? = nil,
+        onYield: (() -> Void)? = nil,
+        onDraw: ((PulseRequest) -> Void)? = nil
     ) {
         self.config = config
         self.presenceProvider = presenceProvider
@@ -697,6 +704,8 @@ public struct Runner {
         self.environment = environment
         self.onDefer = onDefer
         self.onSuppress = onSuppress
+        self.onYield = onYield
+        self.onDraw = onDraw
     }
 
     /// Draws the aura for the request, or stashes it when nobody is at the machine.
@@ -719,13 +728,17 @@ public struct Runner {
             return 0
         }
 
-        if request.revisit,
+        // A live `--hold` aura is the user's hands-free anchor: it is never
+        // deferred into `revisit`, even after the idle threshold has passed.
+        if !request.hold,
+           request.revisit,
            presenceProvider.snapshot().isAway(idleThresholdSeconds: request.revisitIdleSeconds) {
             return deferGlow(request)
         }
 
-        draw(request)
-        return 0
+        // Cross-process handoff: only the highest-priority live aura may own the
+        // screen, so overlapping detached hooks never stack full-screen windows.
+        return coordinatedDraw(request)
     }
 
     /// Queues the glow and arranges for it to be replayed on return.
@@ -742,8 +755,7 @@ public struct Runner {
             try PendingQueue(directory: stateDir).record(pending, maxWaitSeconds: maxWait)
         } catch {
             PulseLog.warn("revisit: could not queue glow (\(error.localizedDescription)); glowing now")
-            draw(request)
-            return 0
+            return coordinatedDraw(request)
         }
 
         if let onDefer {
@@ -755,7 +767,8 @@ public struct Runner {
                 stateDir: stateDir,
                 maxWaitSeconds: maxWait,
                 idleThresholdSeconds: request.revisitIdleSeconds,
-                presence: presenceProvider
+                presence: presenceProvider,
+                onReplay: { item in replayUnderLease(item) }
             )
         }
         // Foreground call: hand the wait to a background watcher so the shell returns.
@@ -768,6 +781,52 @@ public struct Runner {
             ])
         }
         return 0
+    }
+
+    /// Replays a queued glow under the cross-process lease, so the inline detached
+    /// waiter can never paint on top of a live `--hold`.
+    private func replayUnderLease(_ item: PendingAura) {
+        let coordinator = AuraCoordinator(directory: stateDir)
+        guard case .claimed = coordinator.acquire(agent: item.agent, hold: false) else {
+            PulseLog.debug("revisit: yielded to a higher-priority active aura")
+            return
+        }
+        defer { coordinator.release() }
+        _ = ScreenEdgeGlowActuator().flash(
+            .init(
+                colorHex: item.colorHex,
+                colors: item.colors,
+                durationMs: item.durationMs,
+                display: item.display
+            )
+        )
+    }
+
+    /// Claims screen ownership and paints, or yields to a higher-priority aura.
+    /// Shared by the normal path and the queue-failure fallback so a glow is never
+    /// painted uncoordinated on top of a live `--hold`.
+    private func coordinatedDraw(_ request: PulseRequest) -> Int32 {
+        let coordinator = AuraCoordinator(directory: stateDir)
+        switch coordinator.acquire(agent: request.agent, hold: request.hold) {
+        case .yielded:
+            PulseLog.debug("notify: yielded to higher-priority active aura")
+            onYield?()
+            return 0
+        case .claimed:
+            defer { coordinator.release() }
+            paint(request)
+            return 0
+        }
+    }
+
+    /// Draw path shared by the claim and the queue-failure fallback, so a test
+    /// seam can stand in for the real overlay.
+    private func paint(_ request: PulseRequest) {
+        if let onDraw {
+            onDraw(request)
+            return
+        }
+        draw(request)
     }
 
     private func draw(_ request: PulseRequest) {

@@ -934,6 +934,8 @@ public struct SetupManager {
     ///
     /// Only the running-executable branch is stabilized: an explicit `--binary`
     /// override is written exactly as the user gave it.
+    ///
+    /// Only `<prefix>/bin/agent-lume` tails are stabilized.
     public static func stabilizeHomebrewPath(
         _ resolvedPath: String,
         fileManager: FileManager = .default
@@ -947,6 +949,46 @@ public struct SetupManager {
         // fileExists follows symlinks, so this only succeeds when the stable
         // link actually points at a binary that exists right now.
         return fileManager.fileExists(atPath: candidate) ? candidate : resolvedPath
+    }
+
+    // MARK: dual install detection
+
+    /// Standard locations where a second `agent-lume` install may live (e.g.
+    /// curl `~/.local/bin` alongside Homebrew `/opt/homebrew/bin`).
+    public static func standardBinaryCandidates(homeDir: URL) -> [String] {
+        [
+            homeDir.appendingPathComponent(".local/bin/agent-lume").path,
+            "/opt/homebrew/bin/agent-lume",
+            "/usr/local/bin/agent-lume",
+        ]
+    }
+
+    /// Returns any executable in `candidates` that resolves to a different
+    /// physical binary than `activeBinaryPath` (symlinks to the same file are ignored).
+    /// Read-only: nothing is created, copied or modified.
+    public static func otherInstalledBinaries(
+        activeBinaryPath: String,
+        homeDir: URL,
+        candidates: [String]? = nil,
+        fileManager: FileManager = .default
+    ) -> [String] {
+        let activeReal = URL(fileURLWithPath: activeBinaryPath)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+            .path
+
+        var seen: Set<String> = [activeReal]
+        var found: [String] = []
+        for candidate in candidates ?? standardBinaryCandidates(homeDir: homeDir) {
+            guard fileManager.isExecutableFile(atPath: candidate) else { continue }
+            let candidateReal = URL(fileURLWithPath: candidate)
+                .standardizedFileURL
+                .resolvingSymlinksInPath()
+                .path
+            guard seen.insert(candidateReal).inserted else { continue }
+            found.append(candidate)
+        }
+        return found
     }
 
     // MARK: detection

@@ -9,7 +9,7 @@ private func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
-private let version = "1.3.1"
+private let version = "1.3.2"
 
 /// Session id used by `agent-lume awake` leases.
 private func defaultSessionID() -> String {
@@ -51,10 +51,52 @@ private func bootAwakeLine(_ report: BootReport, dryRun: Bool) -> String {
     return parts.isEmpty ? "clean" : parts.joined(separator: "; ")
 }
 
+private func bootAuraLine(_ report: BootReport, dryRun: Bool) -> String {
+    guard report.cleanedStaleActiveAura else { return "clean" }
+    return dryRun ? "would sweep stale aura lease" : "stale aura lease swept"
+}
+
 private func bootRevisitLine(_ report: BootReport) -> String {
     guard report.pendingRevisitCount > 0 else { return "queue empty" }
     let queue = "\(report.pendingRevisitCount) pending"
     return report.startedRevisitWatcher ? "\(queue); watcher started" : queue
+}
+
+/// Paints a queued glow under the cross-process lease, so a replay can never
+/// stack on top of a live `--hold`.
+private func replayGlow(_ item: PendingAura) {
+    let coordinator = AuraCoordinator(directory: StateDirectory.defaultURL())
+    guard case .claimed = coordinator.acquire(agent: item.agent, hold: false) else {
+        PulseLog.debug("revisit: yielded to a higher-priority active aura")
+        return
+    }
+    defer { coordinator.release() }
+    _ = ScreenEdgeGlowActuator().flash(
+        .init(
+            colorHex: item.colorHex,
+            colors: item.colors,
+            durationMs: item.durationMs,
+            display: item.display
+        )
+    )
+}
+
+/// Paints one showcase aura under the same lease.
+private func showcaseGlow(_ preset: Preset, display: DisplayTarget) {
+    let coordinator = AuraCoordinator(directory: StateDirectory.defaultURL())
+    guard case .claimed = coordinator.acquire(agent: preset.name, hold: false) else {
+        PulseLog.debug("showcase: yielded to a higher-priority active aura")
+        return
+    }
+    defer { coordinator.release() }
+    _ = ScreenEdgeGlowActuator().flash(
+        .init(
+            colorHex: preset.colorHex,
+            colors: preset.colors,
+            durationMs: preset.durationMs,
+            display: display
+        )
+    )
 }
 
 // Parse first so even --help/--dry-run paths are cheap and side-effect free.
@@ -137,14 +179,7 @@ case let .showcase(options):
         let preset = loaded.config.preset(for: name, colorsOverride: options.colors)
         print("→ \(preset.name)")
         fflush(stdout)
-        _ = ScreenEdgeGlowActuator().flash(
-            .init(
-                colorHex: preset.colorHex,
-                colors: preset.colors,
-                durationMs: preset.durationMs,
-                display: display
-            )
-        )
+        showcaseGlow(preset, display: display)
         if !CancelFlag.shared.isCancelled {
             usleep(300_000)
         }
@@ -184,14 +219,7 @@ case let .revisit(action):
             print("agent-lume: nothing queued")
             exit(0)
         }
-        _ = ScreenEdgeGlowActuator().flash(
-            .init(
-                colorHex: item.colorHex,
-                colors: item.colors,
-                durationMs: item.durationMs,
-                display: item.display
-            )
-        )
+        replayGlow(item)
         exit(0)
 
     case .clear:
@@ -204,7 +232,8 @@ case let .revisit(action):
         exit(RevisitWaiter.watchAndReplay(
             stateDir: stateDir,
             maxWaitSeconds: maxWaitOverride ?? maxWait,
-            idleThresholdSeconds: idleOverride ?? idle
+            idleThresholdSeconds: idleOverride ?? idle,
+            onReplay: { item in replayGlow(item) }
         ))
     }
 
@@ -369,6 +398,16 @@ case let .setup(options):
     if options.dryRun {
         print("  dry run   nothing will be written")
     }
+    if !options.remove {
+        // Calm, non-destructive heads-up: a curl install and a Homebrew install
+        // both wired into hooks would otherwise fight over every glow.
+        let others = SetupManager.otherInstalledBinaries(activeBinaryPath: binary, homeDir: home)
+        if !others.isEmpty {
+            let list = others.map { SetupFormat.shorten($0, homeDir: home) }.joined(separator: ", ")
+            let active = SetupFormat.shorten(binary, homeDir: home)
+            print("  note      another agent-lume exists at \(list); hooks and login job point to \(active)")
+        }
+    }
 
     if !options.dryRun && !options.assumeYes {
         guard isatty(STDIN_FILENO) == 1 else {
@@ -493,6 +532,7 @@ case let .boot(options):
             print("  skipped     \(bootAgentList(report.skippedAgents))")
         }
         print("  awake       \(bootAwakeLine(report, dryRun: options.dryRun))")
+        print("  aura        \(bootAuraLine(report, dryRun: options.dryRun))")
         print("  revisit     \(bootRevisitLine(report))")
         if options.dryRun {
             print("  dry run     nothing will be written")
