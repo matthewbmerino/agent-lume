@@ -134,7 +134,7 @@ agent-lume notify --agent custom --colors '#FF9F0A,#FFD60A' --duration 2600
 
 ## How it works
 
-A borderless, click-through window on each display holds a full-screen `CAMetalLayer`. A fragment shader finds the rounded screen edge, samples the palette around the perimeter and paints a moving ribbon with a rim light. It runs at the display's refresh rate, up to 120 Hz on ProMotion. If Metal is unavailable, the same palette is drawn with CoreAnimation instead. The window never takes focus and closes itself.
+A borderless, click-through window on each display holds a full-screen `CAMetalLayer`. A fragment shader traces the display's rounded bezel—flowing smoothly around the MacBook camera notch on notched panels—samples the palette around the perimeter, and paints a moving caustic ribbon with a rim light. On Liquid Retina XDR and other EDR displays it renders in `extendedLinearDisplayP3` float16 with a restrained specular lift; on SDR monitors it stays in standard sRGB. Each display is paced to its own native refresh rate via `CADisplayLink` (up to 120 Hz on ProMotion), respects macOS Reduce Motion, stays hidden from screen shares (`sharingType = .none`), never takes focus, and closes itself. If Metal is unavailable, the same palette is drawn with CoreAnimation instead.
 
 ## Configuration
 
@@ -156,7 +156,7 @@ Configs written by v1.1.0 keep working untouched.
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 59 cases, 792 assertions
+./scripts/test.sh              # 67 cases, 898 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 

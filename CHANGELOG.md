@@ -3,6 +3,41 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [1.3.0]
+
+### Added
+
+- **Notch-aware & per-display bezel geometry (`DisplayGeometry.swift`).** Reads
+  `NSScreen.safeAreaInsets` and `auxiliaryTopLeftArea`/`auxiliaryTopRightArea` so the
+  Metal aura curves smoothly around the MacBook camera notch with concave shoulder
+  fillets and a refined top-center spill, while external monitors get tight,
+  physically appropriate square-bezel corners.
+- **Liquid Retina XDR / Display P3 optics.** Activates `.rgba16Float`,
+  `wantsExtendedDynamicRangeContent`, and `extendedLinearDisplayP3` on EDR-capable
+  panels with perceptual `srgbToLinear` conversion and a restrained highlight-only
+  lift (capped at `1.75×`) so rich brand palettes never wash out and SDR monitors
+  stay untouched.
+- **Per-surface hardware vsync (`CADisplayLink`).** Uses `NSWindow.displayLink` on
+  macOS 14+ (matching 120 Hz ProMotion and 60 Hz external displays independently,
+  paired with a stall watchdog and a clean macOS 13 fallback) instead of a fixed
+  8 ms polling loop.
+- **Automatic macOS etiquette.** Overlay windows now default to
+  `window.sharingType = .none` so personal glows never leak into Zoom/Meet screen
+  shares or recordings (opt in via `AGENT_LUME_SHARE_VISIBLE=1`), and automatically
+  honor macOS **Reduce Motion** (`accessibilityDisplayShouldReduceMotion`) with a
+  calm, motionless perimeter fade in both Metal and CoreAnimation fallback paths.
+
+### Fixed
+
+- **Hermes gateway `calm`-mode suppression.** When Hermes executes delegated
+  `--oneshot`, `subagent`, or `cron` runs inside its long-lived background gateway
+  daemon (which does not inherit caller env vars like `ANTIGRAVITY_AGENT`),
+  `hook-hermes` now performs a read-only `SQLite3` lookup against
+  `$HERMES_HOME/state.db` by `session_id` (plus payload `kanban_task_id` /
+  `parent_session_id` checks) to silence automated/delegated runs in `calm` mode
+  while keeping interactive Hermes sessions (`desktop`, `gui`, `cli`, `local`,
+  `telegram`) glowing normally.
+
 ## [1.2.1]
 
 ### Added

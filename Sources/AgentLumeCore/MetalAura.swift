@@ -5,30 +5,50 @@ import QuartzCore
 import Metal
 import simd
 
+// MARK: - Uniform layout
+
+/// Byte layout shared by the Swift writer, the MSL `Uniforms` struct and
+/// `Tools/DemoFrames/main.swift`. The three must stay in lockstep.
+public enum MetalAuraLayout {
+    /// 176 bytes: a 48-byte prologue followed by eight `float4` palette slots.
+    public static let uniformsStride: Int = MemoryLayout<CausticUniforms>.stride
+}
+
+struct CausticUniforms {
+    var resolution: SIMD2<Float>    // offset 0,  size 8
+    var time: Float                // offset 8,  size 4
+    var duration: Float            // offset 12, size 4
+    var colorCount: Int32          // offset 16, size 4
+    var reduceMotion: Int32        // offset 20, size 4
+    var edrHeadroom: Float         // offset 24, size 4
+    var cornerRadius: Float        // offset 28, size 4
+    var notchRect: SIMD4<Float>    // offset 32, size 16 (x=offset, y=width, z=height, w=radius)
+    var c0: SIMD4<Float>           // offset 48
+    var c1: SIMD4<Float>           // offset 64
+    var c2: SIMD4<Float>           // offset 80
+    var c3: SIMD4<Float>           // offset 96
+    var c4: SIMD4<Float>           // offset 112
+    var c5: SIMD4<Float>           // offset 128
+    var c6: SIMD4<Float>           // offset 144
+    var c7: SIMD4<Float>           // offset 160 → stride 176
+}
+
 /// The screen-edge aura: a Metal fragment shader on a full-screen `CAMetalLayer`.
 ///
 /// Rendering is best-effort. `render` returns `false` on any Metal failure
 /// (no device, shader compile error, uncreatable pipeline) so the caller can
 /// fall back to the CoreAnimation `aurora` border. Always invoked on the main thread.
 enum MetalBorderAura {
-    // MARK: - Uniforms
+    // MARK: - Per-surface state
 
-    private struct CausticUniforms {
-        var resolution: SIMD2<Float>
-        var time: Float
-        var duration: Float
-        var colorCount: Int32
-        var _pad0: Int32 = 0
-        var _pad1: Int32 = 0
-        var _pad2: Int32 = 0
-        var c0: SIMD4<Float>
-        var c1: SIMD4<Float>
-        var c2: SIMD4<Float>
-        var c3: SIMD4<Float>
-        var c4: SIMD4<Float>
-        var c5: SIMD4<Float>
-        var c6: SIMD4<Float>
-        var c7: SIMD4<Float>
+    private struct RenderItem {
+        let window: NSWindow
+        let layer: CAMetalLayer
+        let pipeline: MTLRenderPipelineState
+        let cornerRadiusPx: Float
+        let notchVector: SIMD4<Float>
+        let edrHeadroom: Float
+        let colorCount: Int32
     }
 
     // MARK: - Shader
@@ -42,9 +62,10 @@ enum MetalBorderAura {
         float time;
         float duration;
         int colorCount;
-        int _pad0;
-        int _pad1;
-        int _pad2;
+        int reduceMotion;
+        float edrHeadroom;
+        float cornerRadius;
+        float4 notchRect;   // x=centerOffsetX, y=width, z=height, w=cornerRadius (pixels)
         float4 colors[8];
     };
 
@@ -80,15 +101,56 @@ enum MetalBorderAura {
         return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     }
 
+    // Polynomial smooth maximum: keeps the notch shoulder continuous with the bezel.
+    float smax(float a, float b, float k) {
+        float h = max(k - abs(a - b), 0.0) / max(k, 1e-4);
+        return max(a, b) + h * h * k * 0.25;
+    }
+
+    // IEC 61966-2-1 sRGB -> linear, mirrored by DisplayProfile.srgbToLinear.
+    float3 srgbToLinear(float3 c) {
+        float3 low = c / 12.92;
+        float3 high = pow(max((c + 0.055) / 1.055, float3(0.0)), float3(2.4));
+        return select(high, low, c <= 0.04045);
+    }
+
     fragment float4 causticFragment(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
         float2 px = in.uv * u.resolution;
         float2 halfRes = u.resolution * 0.5;
+        // Clip-space +Y is the top of the screen, so +halfRes.y is the top bezel:
+        // that is where the MacBook camera housing lives.
         float2 p = px - halfRes;
         float minDim = min(u.resolution.x, u.resolution.y);
 
-        // Distance inward from the rounded screen bezel (0 at edge, positive going inward).
-        float cornerR = minDim * 0.032;
-        float edgeDist = max(0.0, -sdRoundedBox(p, halfRes, cornerR));
+        // Screen + notch signed distance. Negative inside the glass, 0 on the
+        // bezel/notch contour, positive outside the glass or inside the housing.
+        float cornerR = u.cornerRadius > 0.0 ? u.cornerRadius : (minDim * 0.032);
+        float dOuter = sdRoundedBox(p, halfRes, cornerR);
+        float dScreen = dOuter;
+        float dNotch = 1e6;
+        float notchProximity = 0.0;
+        bool notched = (u.notchRect.y > 0.0 && u.notchRect.z > 0.0);
+
+        if (notched) {
+            float2 notchCenter = float2(u.notchRect.x, halfRes.y);
+            float2 notchHalfSize = float2(u.notchRect.y * 0.5, u.notchRect.z);
+            float notchR = u.notchRect.w;
+            dNotch = sdRoundedBox(p - notchCenter, notchHalfSize, notchR);
+            float shoulderK = max(notchR * 0.85, 1.0);
+            dScreen = smax(dOuter, -dNotch, shoulderK);
+
+            // Discard pixels strictly inside the camera housing cutout.
+            if (-dNotch > dOuter && dScreen > 1.5) {
+                return float4(0.0);
+            }
+
+            // Refine ribbon spill around the notch so it stays jewel-like above
+            // top-center app chrome.
+            notchProximity = 1.0 - smoothstep(0.0, u.notchRect.z * 2.2, max(dNotch, 0.0));
+        }
+
+        // Distance inward from the bezel (0 at edge, positive going inward).
+        float edgeDist = max(0.0, -dScreen);
         float normDist = edgeDist / minDim;
 
         // Early out for the clear center of the screen.
@@ -114,24 +176,42 @@ enum MetalBorderAura {
             envOut = 1.0 - smoothstep(0.69, 1.0, progress);
             breathe = 0.89 + 0.11 * sin(progress * 6.2831853 * 1.25);
         }
-        float envelope = envIn * envOut * breathe;
 
         // Wave along the bezel.
         float wave1 = sin(theta * 2.5 - t * 1.85 + sin(theta * 2.0 + t * 1.05) * 1.0);
         float wave2 = cos(theta * 4.0 + t * 2.35 - normDist * 22.0);
         float wave3 = sin(theta * 6.0 - t * 3.20 + wave1 * 1.4);
 
-        // Ribbon thickness.
-        float liquidWidth = (0.033 + 0.014 * (0.5 + 0.5 * wave1) + 0.006 * wave2) * (0.58 + 0.42 * envIn);
+        // Ribbon thickness, caustic filaments, bright rim and palette phase.
+        float liquidWidth;
+        float causticPattern;
+        float caustic2;
+        float rim = exp(-pow(normDist / 0.0062, 1.85));
+        float colorPhase;
+
+        if (u.reduceMotion != 0) {
+            // Still life: no breathing, no travelling waves, no spin. The inner
+            // bloom and dissolve envelopes are preserved so cues stay legible.
+            breathe = 1.0;
+            wave1 = 0.0;
+            wave2 = 0.0;
+            wave3 = 0.0;
+            liquidWidth = 0.036 * mix(1.0, 0.65, notchProximity) * (0.72 + 0.28 * envIn);
+            colorPhase = (theta / 6.2831853) + normDist * 0.45;
+            causticPattern = 0.22;
+            caustic2 = 0.14;
+        } else {
+            liquidWidth = (0.033 + 0.014 * (0.5 + 0.5 * wave1) + 0.006 * wave2) * (0.58 + 0.42 * envIn);
+            liquidWidth *= mix(1.0, 0.65, notchProximity);
+            causticPattern = pow(0.5 + 0.5 * sin(theta * 5.5 + t * 2.6 + wave1 * 1.8 - normDist * 44.0), 4.0);
+            caustic2 = pow(0.5 + 0.5 * cos(theta * 8.5 - t * 3.5 + wave2 * 1.5 + normDist * 34.0), 5.0);
+            colorPhase = (theta / 6.2831853) + t * 0.22 + wave1 * 0.075 + normDist * 1.25;
+        }
+
+        float envelope = envIn * envOut * breathe;
         float outerAura = exp(-pow(normDist / max(liquidWidth, 0.0035), 1.4));
 
-        // Caustic filaments and a bright rim.
-        float causticPattern = pow(0.5 + 0.5 * sin(theta * 5.5 + t * 2.6 + wave1 * 1.8 - normDist * 44.0), 4.0);
-        float caustic2 = pow(0.5 + 0.5 * cos(theta * 8.5 - t * 3.5 + wave2 * 1.5 + normDist * 34.0), 5.0);
-        float rim = exp(-pow(normDist / 0.0062, 1.85));
-
         // Palette sampling with a phase warp.
-        float colorPhase = (theta / 6.2831853) + t * 0.22 + wave1 * 0.075 + normDist * 1.25;
         float3 baseCol = samplePalette(u, colorPhase);
         float3 shiftCol = samplePalette(u, colorPhase + 0.16 + wave2 * 0.065);
         float3 col = mix(baseCol, shiftCol, 0.38 + 0.30 * causticPattern);
@@ -141,7 +221,22 @@ enum MetalBorderAura {
         col += float3(1.0) * (filament * 0.36 + rim * 0.40);
 
         float alpha = clamp((outerAura * 0.68 + filament * 0.34 + rim * 0.52) * envelope, 0.0, 0.90);
-        // Premultiplied alpha for seamless compositing over desktop.
+
+        // Crisp anti-aliasing on the notch border only; the outer display corner
+        // stays flush to the glass.
+        if (notched && dScreen > 0.0 && -dNotch > dOuter) {
+            alpha *= 1.0 - smoothstep(0.0, 1.5, dScreen);
+        }
+
+        if (u.edrHeadroom > 1.0) {
+            // Perceptual sRGB first, then linearise and lift only the highlights.
+            float3 outCol = srgbToLinear(clamp(col, 0.0, 1.0));
+            float headroom = clamp(u.edrHeadroom, 1.0, 1.75);
+            float specularMask = clamp(rim * 0.78 + filament * 0.55, 0.0, 1.0);
+            outCol *= 1.0 + (headroom - 1.0) * specularMask;
+            return float4(outCol * alpha, alpha);
+        }
+        // SDR: premultiplied alpha for seamless compositing over the desktop.
         return float4(col * alpha, alpha);
     }
     """
@@ -171,47 +266,86 @@ enum MetalBorderAura {
             return false
         }
 
-        let pipeDesc = MTLRenderPipelineDescriptor()
-        pipeDesc.vertexFunction = vert
-        pipeDesc.fragmentFunction = frag
-        pipeDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
-
-        let pipeline: MTLRenderPipelineState
+        let sdrPipeline: MTLRenderPipelineState
         do {
-            pipeline = try device.makeRenderPipelineState(descriptor: pipeDesc)
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vert
+            desc.fragmentFunction = frag
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            sdrPipeline = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
             PulseLog.warn("metal: pipeline creation failed (\(error.localizedDescription)); falling back to aurora")
             return false
         }
 
-        let duration = max(1.0, Double(options.durationMs) / 1000.0)
-        var surfaces: [(window: NSWindow, layer: CAMetalLayer)] = []
+        let selected = DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display)
+            .filter { $0.frame.width > 1 && $0.frame.height > 1 }
+            .map { ($0, DisplayProfile.from(screen: $0)) }
 
-        for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
+        guard !selected.isEmpty else {
+            PulseLog.warn("metal: no drawable screens; falling back to aurora")
+            return false
+        }
+
+        // Float16 EDR pipeline is only ever compiled for EDR-capable hardware.
+        var edrPipeline: MTLRenderPipelineState?
+        if selected.contains(where: { $0.1.usesEDR }) {
+            do {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vert
+                desc.fragmentFunction = frag
+                desc.colorAttachments[0].pixelFormat = .rgba16Float
+                edrPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            } catch {
+                PulseLog.warn("metal: EDR pipeline unavailable (\(error.localizedDescription)); staying SDR")
+                edrPipeline = nil
+            }
+        }
+
+        let reduceMotion = OverlayEtiquette.liveReduceMotion()
+        let sharingType = OverlayEtiquette.windowSharingType()
+
+        var items: [RenderItem] = []
+        for (screen, profile) in selected {
             let frame = screen.frame
-            guard frame.width > 1, frame.height > 1 else { continue }
-            let scale = max(1.0, screen.backingScaleFactor)
+            let useEDR = profile.usesEDR && edrPipeline != nil
+            let pipeline = useEDR ? (edrPipeline ?? sdrPipeline) : sdrPipeline
 
-            let window = makeOverlayWindow(frame: frame)
+            let window = makeOverlayWindow(frame: frame, sharingType: sharingType)
             let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
             let metalLayer = CAMetalLayer()
             metalLayer.device = device
-            metalLayer.pixelFormat = .bgra8Unorm
+            metalLayer.pixelFormat = useEDR ? .rgba16Float : .bgra8Unorm
+            metalLayer.wantsExtendedDynamicRangeContent = useEDR
+            if useEDR {
+                metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+            }
+            metalLayer.displaySyncEnabled = true
+            metalLayer.presentsWithTransaction = false
             metalLayer.framebufferOnly = true
             metalLayer.isOpaque = false
             metalLayer.backgroundColor = NSColor.clear.cgColor
-            metalLayer.contentsScale = scale
+            metalLayer.contentsScale = profile.backingScaleFactor
             metalLayer.frame = view.bounds
-            metalLayer.drawableSize = CGSize(width: frame.width * scale, height: frame.height * scale)
+            metalLayer.drawableSize = profile.resolutionPx
 
             view.wantsLayer = true
             view.layer = metalLayer
             window.contentView = view
             window.orderFrontRegardless()
-            surfaces.append((window, metalLayer))
+
+            items.append(RenderItem(
+                window: window,
+                layer: metalLayer,
+                pipeline: pipeline,
+                cornerRadiusPx: profile.cornerRadiusPx,
+                notchVector: profile.notch.uniformVector,
+                edrHeadroom: useEDR ? profile.edrHeadroom : 1.0,
+                colorCount: Int32(min(palette.count, 8))
+            ))
         }
 
-        guard !surfaces.isEmpty else {
+        guard !items.isEmpty else {
             PulseLog.warn("metal: no drawable screens; falling back to aurora")
             return false
         }
@@ -235,60 +369,295 @@ enum MetalBorderAura {
             let rgb = RGB(hex: approvedHexes[idx % approvedHexes.count]) ?? RGB(r: 0.13, g: 0.77, b: 0.37)
             return SIMD4<Float>(Float(rgb.r), Float(rgb.g), Float(rgb.b), 1.0)
         }
-        let colorCount = Int32(min(palette.count, 8))
 
-        let start = CACurrentMediaTime()
-        let shaderDuration: Float = options.hold ? -1.0 : Float(duration)
+        let duration = max(1.0, Double(options.durationMs) / 1000.0)
         let loopDuration: TimeInterval = options.hold ? 180.0 : (duration + 0.04)
-        runLoop(duration: loopDuration, fadeOutOnCancel: options.hold, windows: surfaces.map { $0.window }) { approveMix in
-            autoreleasepool {
-                let mixT = max(Float(0), min(Float(1), approveMix))
-                let active: [SIMD4<Float>]
-                if mixT > 0 {
-                    active = (0..<8).map { idx in
-                        padded[idx] + (approvedPadded[idx] - padded[idx]) * mixT
-                    }
-                } else {
-                    active = padded
-                }
-                for surface in surfaces {
-                    guard let drawable = surface.layer.nextDrawable(),
-                          let cmdBuf = queue.makeCommandBuffer() else { continue }
+        let maxFPS = selected.map { $0.1.maxFramesPerSecond }.max() ?? 60
 
-                    let size = surface.layer.drawableSize
-                    let res = SIMD2<Float>(Float(size.width), Float(size.height))
-
-                    let pass = MTLRenderPassDescriptor()
-                    pass.colorAttachments[0].texture = drawable.texture
-                    pass.colorAttachments[0].loadAction = .clear
-                    pass.colorAttachments[0].storeAction = .store
-                    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-
-                    guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { continue }
-                    var uniforms = CausticUniforms(
-                        resolution: res,
-                        time: Float(CACurrentMediaTime() - start),
-                        duration: shaderDuration,
-                        colorCount: colorCount,
-                        c0: active[0], c1: active[1], c2: active[2], c3: active[3],
-                        c4: active[4], c5: active[5], c6: active[6], c7: active[7]
-                    )
-                    encoder.setRenderPipelineState(pipeline)
-                    encoder.setFragmentBytes(&uniforms, length: MemoryLayout<CausticUniforms>.stride, index: 0)
-                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-                    encoder.endEncoding()
-
-                    cmdBuf.present(drawable)
-                    cmdBuf.commit()
+        let loop = RenderLoop(
+            items: items,
+            queue: queue,
+            startTime: CACurrentMediaTime(),
+            loopDuration: loopDuration,
+            shaderDuration: options.hold ? -1.0 : Float(duration),
+            fadeOutOnCancel: options.hold,
+            reduceMotion: reduceMotion,
+            colorCount: Int32(min(palette.count, 8)),
+            palette: { mix in
+                let mixT = max(Float(0), min(Float(1), mix))
+                guard mixT > 0 else { return padded }
+                return (0..<8).map { idx in
+                    padded[idx] + (approvedPadded[idx] - padded[idx]) * mixT
                 }
             }
+        )
+
+        if #available(macOS 14.0, *) {
+            loop.begin()
+            while !loop.isFinished {
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.05))
+            }
+        } else {
+            // macOS 13: paced run loop at the fastest attached display's ceiling.
+            loop.runLegacy(maxFramesPerSecond: maxFPS)
+        }
+        loop.stop()
+
+        for item in items {
+            item.window.alphaValue = 0
+            item.window.orderOut(nil)
+            item.window.contentView = nil
+            item.window.close()
         }
         return true
     }
 
+    // MARK: - Frame pacing
+
+    /// Main-thread render clock. Drives every surface from per-surface display
+    /// links (macOS 14+) or a capped run loop (macOS 13), with a 50 ms watchdog
+    /// that guarantees termination even if a display stops delivering callbacks.
+    private final class RenderLoop {
+        private struct Phase {
+            var mix: Float
+            var alpha: CGFloat
+            var done: Bool
+        }
+
+        let items: [RenderItem]
+        let queue: MTLCommandQueue
+        let startTime: CFTimeInterval
+        let loopDuration: TimeInterval
+        let shaderDuration: Float
+        let fadeOutOnCancel: Bool
+        let reduceMotion: Bool
+        let colorCount: Int32
+        let palette: (Float) -> [SIMD4<Float>]
+
+        private var fadeStart: CFTimeInterval?
+        private var approved = false
+        private(set) var isFinished = false
+
+        private var watchdog: Timer?
+        /// Keeps display-link targets alive for the loop's lifetime (macOS 14+).
+        private var linkTargets: [NSObject] = []
+        /// Invalidates every display link on teardown (macOS 14+).
+        private var teardownLinks: (() -> Void)?
+        /// Timestamp of the last frame any surface rendered; drives the watchdog's
+        /// stall detection so it never duplicates live display-link work.
+        private var lastFrameTime: CFTimeInterval = 0
+
+        init(
+            items: [RenderItem],
+            queue: MTLCommandQueue,
+            startTime: CFTimeInterval,
+            loopDuration: TimeInterval,
+            shaderDuration: Float,
+            fadeOutOnCancel: Bool,
+            reduceMotion: Bool,
+            colorCount: Int32,
+            palette: @escaping (Float) -> [SIMD4<Float>]
+        ) {
+            self.items = items
+            self.queue = queue
+            self.startTime = startTime
+            self.loopDuration = loopDuration
+            self.shaderDuration = shaderDuration
+            self.fadeOutOnCancel = fadeOutOnCancel
+            self.reduceMotion = reduceMotion
+            self.colorCount = colorCount
+            self.palette = palette
+        }
+
+        deinit {
+            stop()
+        }
+
+        func begin() {
+            if #available(macOS 14.0, *) {
+                var links: [CADisplayLink] = []
+                for index in items.indices {
+                    let target = DisplayLinkTarget(loop: self, index: index)
+                    let link = items[index].window.displayLink(
+                        target: target,
+                        selector: #selector(DisplayLinkTarget.onFrame(_:))
+                    )
+                    link.add(to: .main, forMode: .common)
+                    links.append(link)
+                    linkTargets.append(target)
+                }
+                teardownLinks = { [links] in
+                    for link in links { link.invalidate() }
+                }
+            }
+
+            let timer = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                if self.watchdogTick() {
+                    timer.invalidate()
+                }
+            }
+            watchdog = timer
+            RunLoop.main.add(timer, forMode: .common)
+        }
+
+        func stop() {
+            watchdog?.invalidate()
+            watchdog = nil
+            teardownLinks?()
+            teardownLinks = nil
+            linkTargets.removeAll()
+        }
+
+        /// Safety net: always enforces the hard deadline, and only renders when the
+        /// display links have gone quiet (asleep/disconnected panel, or no link at
+        /// all). A healthy display never sees duplicated frames from this path.
+        @discardableResult
+        func watchdogTick(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            guard !isFinished else { return true }
+            if now - startTime >= loopDuration + 1.5 {
+                isFinished = true
+                return true
+            }
+            if lastFrameTime > 0, now - lastFrameTime < 0.2 {
+                // Display links are delivering frames; they own cancellation too.
+                return false
+            }
+            return tickAll(now: now)
+        }
+
+        @discardableResult
+        func tick(surfaceIndex: Int, now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            guard !isFinished else { return true }
+            lastFrameTime = now
+            let phase = phase(at: now)
+            if items.indices.contains(surfaceIndex) {
+                draw(items[surfaceIndex], now: now, mix: phase.mix, alpha: phase.alpha)
+            }
+            if phase.done { isFinished = true }
+            return isFinished
+        }
+
+        @discardableResult
+        func tickAll(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            guard !isFinished else { return true }
+            lastFrameTime = now
+            let phase = phase(at: now)
+            for item in items {
+                draw(item, now: now, mix: phase.mix, alpha: phase.alpha)
+            }
+            if phase.done { isFinished = true }
+            return isFinished
+        }
+
+        /// Runs the macOS 13 run-loop fallback at the display's native ceiling.
+        func runLegacy(maxFramesPerSecond: Int) {
+            let interval = 1.0 / Double(max(60, maxFramesPerSecond))
+            while !isFinished {
+                tickAll()
+                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(interval))
+            }
+        }
+
+        // MARK: State machine
+
+        private func phase(at now: CFTimeInterval) -> Phase {
+            // Hard watchdog deadline: never allow a hung overlay.
+            if now - startTime >= loopDuration + 1.5 {
+                return Phase(mix: 0, alpha: 0, done: true)
+            }
+
+            guard fadeOutOnCancel else {
+                let expired = CancelFlag.shared.isCancelled || (now - startTime) >= loopDuration
+                return Phase(mix: 0, alpha: 1, done: expired)
+            }
+
+            if fadeStart == nil {
+                if CancelFlag.shared.isCancelled || (now - startTime) >= loopDuration {
+                    fadeStart = now
+                    approved = CancelFlag.shared.isApproved
+                } else {
+                    return Phase(mix: 0, alpha: 1, done: false)
+                }
+            }
+
+            let elapsed = max(0, now - (fadeStart ?? now))
+            if approved {
+                // Crisp crimson -> bright greenlight morph over 180ms, brief luminous
+                // hold, then a silky S-curve dissolve out by 860ms.
+                let total: TimeInterval = 0.86
+                let mix = Float(MetalBorderAura.smoothstep(0.0, 0.18, elapsed))
+                let fade = 1.0 - MetalBorderAura.smoothstep(0.34, total, elapsed)
+                return Phase(mix: mix, alpha: CGFloat(max(0, fade)), done: elapsed >= total)
+            }
+            // Cancelled / denied: keep crimson and dissolve over 280ms.
+            let total: TimeInterval = 0.28
+            let fade = 1.0 - MetalBorderAura.smoothstep(0.0, total, elapsed)
+            return Phase(mix: 0, alpha: CGFloat(max(0, fade)), done: elapsed >= total)
+        }
+
+        // MARK: Drawing
+
+        private func draw(_ item: RenderItem, now: CFTimeInterval, mix: Float, alpha: CGFloat) {
+            item.window.alphaValue = alpha
+            guard let drawable = item.layer.nextDrawable(),
+                  let cmdBuf = queue.makeCommandBuffer() else { return }
+
+            let size = item.layer.drawableSize
+            let pass = MTLRenderPassDescriptor()
+            pass.colorAttachments[0].texture = drawable.texture
+            pass.colorAttachments[0].loadAction = .clear
+            pass.colorAttachments[0].storeAction = .store
+            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+            guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return }
+
+            let colors = palette(mix)
+            var uniforms = CausticUniforms(
+                resolution: SIMD2<Float>(Float(size.width), Float(size.height)),
+                time: Float(now - startTime),
+                duration: shaderDuration,
+                colorCount: item.colorCount,
+                reduceMotion: reduceMotion ? 1 : 0,
+                edrHeadroom: item.edrHeadroom,
+                cornerRadius: item.cornerRadiusPx,
+                notchRect: item.notchVector,
+                c0: colors[0], c1: colors[1], c2: colors[2], c3: colors[3],
+                c4: colors[4], c5: colors[5], c6: colors[6], c7: colors[7]
+            )
+            encoder.setRenderPipelineState(item.pipeline)
+            encoder.setFragmentBytes(&uniforms, length: MetalAuraLayout.uniformsStride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+        }
+    }
+
+    /// One display link per surface, so a 120 Hz built-in panel and a 60 Hz
+    /// external display each render at their own native cadence.
+    @available(macOS 14.0, *)
+    private final class DisplayLinkTarget: NSObject {
+        private weak var loop: RenderLoop?
+        private let index: Int
+
+        init(loop: RenderLoop, index: Int) {
+            self.loop = loop
+            self.index = index
+        }
+
+        @objc func onFrame(_ link: CADisplayLink) {
+            _ = loop?.tick(surfaceIndex: index)
+        }
+    }
+
     // MARK: - Overlay plumbing
 
-    private static func makeOverlayWindow(frame: CGRect) -> NSWindow {
+    private static func makeOverlayWindow(frame: CGRect, sharingType: NSWindow.SharingType) -> NSWindow {
         let window = NSWindow(
             contentRect: frame,
             styleMask: [.borderless],
@@ -303,60 +672,13 @@ enum MetalBorderAura {
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         window.isReleasedWhenClosed = false
         window.alphaValue = 1
+        // Invisible in Zoom/Meet/recordings unless explicitly opted in.
+        window.sharingType = sharingType
         return window
     }
 
     private static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
         let t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 0.0001)))
         return t * t * (3.0 - 2.0 * t)
-    }
-
-    /// Spins the main run loop at ~125 Hz (one frame per Metal tick) for `duration`.
-    private static func runLoop(
-        duration: TimeInterval,
-        fadeOutOnCancel: Bool = false,
-        windows: [NSWindow],
-        onTick: ((Float) -> Void)? = nil
-    ) {
-        let deadline = Date().addingTimeInterval(duration)
-        while Date() < deadline && !CancelFlag.shared.isCancelled {
-            onTick?(0)
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.008))
-        }
-        if fadeOutOnCancel {
-            let approved = CancelFlag.shared.isApproved
-            let fadeStart = CACurrentMediaTime()
-            if approved {
-                // Crisp crimson -> bright greenlight morph over 180ms, brief luminous hold,
-                // then silky S-curve dissolve out by 860ms.
-                let totalDuration = 0.86
-                while true {
-                    let elapsed = CACurrentMediaTime() - fadeStart
-                    let colorMix = Float(smoothstep(0.0, 0.18, elapsed))
-                    let fadeOut = 1.0 - smoothstep(0.34, totalDuration, elapsed)
-                    for window in windows { window.alphaValue = fadeOut }
-                    onTick?(colorMix)
-                    if elapsed >= totalDuration { break }
-                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.008))
-                }
-            } else {
-                // Cancelled / denied: keep crimson and smoothly dissolve over 280ms.
-                let fadeDuration = 0.28
-                while true {
-                    let elapsed = CACurrentMediaTime() - fadeStart
-                    let alpha = 1.0 - smoothstep(0.0, fadeDuration, elapsed)
-                    for window in windows { window.alphaValue = alpha }
-                    onTick?(0)
-                    if elapsed >= fadeDuration { break }
-                    RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.008))
-                }
-            }
-        }
-        for window in windows {
-            window.alphaValue = 0
-            window.orderOut(nil)
-            window.contentView = nil
-            window.close()
-        }
     }
 }

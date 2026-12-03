@@ -23,6 +23,7 @@ MODULE_DIR="$WORK"
 
 CORE_SOURCES=(
   "$ROOT/Sources/AgentLumeCore/Config.swift"
+  "$ROOT/Sources/AgentLumeCore/DisplayGeometry.swift"
   "$ROOT/Sources/AgentLumeCore/EdgeAura.swift"
   "$ROOT/Sources/AgentLumeCore/MetalAura.swift"
   "$ROOT/Sources/AgentLumeCore/HookPayload.swift"

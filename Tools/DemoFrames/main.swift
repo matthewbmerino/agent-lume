@@ -20,15 +20,16 @@ struct Preset: Decodable {
     let duration: Double
 }
 
-// Matches CausticUniforms in MetalAura.swift: 160 bytes, 16-byte aligned.
+// Matches CausticUniforms in MetalAura.swift: 176 bytes, 16-byte aligned.
 struct Uniforms {
     var resolution: SIMD2<Float>
     var time: Float
     var duration: Float
     var colorCount: Int32
-    var pad0: Int32
-    var pad1: Int32
-    var pad2: Int32
+    var reduceMotion: Int32
+    var edrHeadroom: Float
+    var cornerRadius: Float
+    var notchRect: SIMD4<Float>
     var c0: SIMD4<Float>
     var c1: SIMD4<Float>
     var c2: SIMD4<Float>
@@ -171,7 +172,7 @@ func writePNG(_ image: CGImage, to url: URL) {
 // MARK: - Render
 
 print("demo-frames: \(width)x\(height) @ \(fps)fps, uniform stride \(MemoryLayout<Uniforms>.stride)")
-if MemoryLayout<Uniforms>.stride != 160 { fail("uniform layout drift") }
+if MemoryLayout<Uniforms>.stride != 176 { fail("uniform layout drift") }
 
 let fileManager = FileManager.default
 let root = URL(fileURLWithPath: outPath, isDirectory: true)
@@ -205,7 +206,11 @@ for preset in presets {
             time: time,
             duration: Float(preset.duration),
             colorCount: Int32(min(palette.count, 8)),
-            pad0: 0, pad1: 0, pad2: 0,
+            reduceMotion: 0,
+            // Demo frames reproduce the v1.2.1 SDR look byte-for-byte.
+            edrHeadroom: 1.0,
+            cornerRadius: 0,
+            notchRect: SIMD4<Float>(repeating: 0),
             c0: padded[0], c1: padded[1], c2: padded[2], c3: padded[3],
             c4: padded[4], c5: padded[5], c6: padded[6], c7: padded[7]
         )

@@ -165,6 +165,8 @@ public final class ScreenEdgeGlowActuator {
     /// every screen bezel. Used when Metal is unavailable (VM, unsupported GPU).
     private func renderAuroraFallback(palette: [RGB], options: Options) -> Bool {
         let duration = max(0.35, Double(options.durationMs) / 1000.0)
+        let reduceMotion = OverlayEtiquette.liveReduceMotion()
+        let sharingType = OverlayEtiquette.windowSharingType()
         var windows: [NSWindow] = []
 
         // Build closed conic stop arrays (first color repeated at end for zero seam).
@@ -187,6 +189,7 @@ public final class ScreenEdgeGlowActuator {
             let frame = screen.frame
             guard frame.width > 1, frame.height > 1 else { continue }
             let scale = max(1.0, screen.backingScaleFactor)
+            let profile = DisplayProfile.from(screen: screen)
 
             let window = NSWindow(
                 contentRect: frame,
@@ -202,6 +205,8 @@ public final class ScreenEdgeGlowActuator {
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
             window.isReleasedWhenClosed = false
             window.alphaValue = 1
+            // Stay invisible in Zoom/Meet/recordings unless explicitly opted in.
+            window.sharingType = sharingType
 
             let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
             content.wantsLayer = true
@@ -218,7 +223,8 @@ public final class ScreenEdgeGlowActuator {
             auroraRoot.opacity = 0
             rootLayer.addSublayer(auroraRoot)
 
-            let radius = options.cornerRadius
+            // Physically appropriate glass radius for this display (drawable px -> points).
+            let radius = CGFloat(profile.cornerRadiusPx) / profile.backingScaleFactor
 
             // Layer 1: Wide ambient aurora spill radiating softly inward from the bezel.
             let ambientLayer = makeFluidRibbonLayer(
@@ -231,19 +237,21 @@ public final class ScreenEdgeGlowActuator {
                 blurRadius: 34,
                 baseOpacity: 0.86,
                 rotationFrom: 0,
-                rotationTo: .pi * 1.45,
+                rotationTo: reduceMotion ? 0 : .pi * 1.45,
                 orbitRadius: 0,
                 duration: duration,
                 useScreenBlend: false
             )
-            let swell = CAKeyframeAnimation(keyPath: "transform.scale")
-            swell.values = [1.022, 0.996, 1.007, 0.998, 1.024]
-            swell.keyTimes = [0.0, 0.18, 0.52, 0.76, 1.0]
-            swell.duration = duration
-            swell.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            swell.isRemovedOnCompletion = false
-            swell.fillMode = .both
-            ambientLayer.add(swell, forKey: "aurora-swell")
+            if !reduceMotion {
+                let swell = CAKeyframeAnimation(keyPath: "transform.scale")
+                swell.values = [1.022, 0.996, 1.007, 0.998, 1.024]
+                swell.keyTimes = [0.0, 0.18, 0.52, 0.76, 1.0]
+                swell.duration = duration
+                swell.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                swell.isRemovedOnCompletion = false
+                swell.fillMode = .both
+                ambientLayer.add(swell, forKey: "aurora-swell")
+            }
             auroraRoot.addSublayer(ambientLayer)
 
             // Layer 2: Counter-swirling, orbiting liquid mid-ribbon that pools & flows organically.
@@ -257,8 +265,8 @@ public final class ScreenEdgeGlowActuator {
                 blurRadius: 14,
                 baseOpacity: 0.92,
                 rotationFrom: 0.4,
-                rotationTo: 0.4 - .pi * 1.25,
-                orbitRadius: min(frame.width, frame.height) * 0.055,
+                rotationTo: reduceMotion ? 0.4 : 0.4 - .pi * 1.25,
+                orbitRadius: reduceMotion ? 0 : min(frame.width, frame.height) * 0.055,
                 duration: duration,
                 useScreenBlend: true
             )
@@ -275,7 +283,7 @@ public final class ScreenEdgeGlowActuator {
                 blurRadius: 2.2,
                 baseOpacity: 0.96,
                 rotationFrom: -0.3,
-                rotationTo: -0.3 + .pi * 2.2,
+                rotationTo: reduceMotion ? -0.3 : -0.3 + .pi * 2.2,
                 orbitRadius: 0,
                 duration: duration,
                 useScreenBlend: true
@@ -284,16 +292,35 @@ public final class ScreenEdgeGlowActuator {
 
             // Master Apple-curve opacity envelope: fast silky bloom, breathing hold, soft dissolve.
             if options.hold {
-                let breathe = CAKeyframeAnimation(keyPath: "opacity")
-                breathe.values = [0.85, 1.0, 0.85]
-                breathe.keyTimes = [0.0, 0.5, 1.0]
-                breathe.duration = 2.4
-                breathe.repeatCount = .infinity
-                breathe.timingFunctions = [
+                if reduceMotion {
+                    // Steady glow: no breathing keyframe when motion is reduced.
+                    auroraRoot.opacity = 0.92
+                } else {
+                    let breathe = CAKeyframeAnimation(keyPath: "opacity")
+                    breathe.values = [0.85, 1.0, 0.85]
+                    breathe.keyTimes = [0.0, 0.5, 1.0]
+                    breathe.duration = 2.4
+                    breathe.repeatCount = .infinity
+                    breathe.timingFunctions = [
+                        CAMediaTimingFunction(name: .easeInEaseOut),
+                        CAMediaTimingFunction(name: .easeInEaseOut),
+                    ]
+                    auroraRoot.add(breathe, forKey: "aurora-envelope")
+                }
+            } else if reduceMotion {
+                // Gentle fade only: bloom in, hold still, dissolve out.
+                let envelope = CAKeyframeAnimation(keyPath: "opacity")
+                envelope.values = [0.0, 1.0, 1.0, 0.0]
+                envelope.keyTimes = [0.0, 0.18, 0.72, 1.0]
+                envelope.duration = duration
+                envelope.timingFunctions = [
+                    CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
                     CAMediaTimingFunction(name: .easeInEaseOut),
-                    CAMediaTimingFunction(name: .easeInEaseOut),
+                    CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
                 ]
-                auroraRoot.add(breathe, forKey: "aurora-envelope")
+                envelope.fillMode = .both
+                envelope.isRemovedOnCompletion = false
+                auroraRoot.add(envelope, forKey: "aurora-envelope")
             } else {
                 let envelope = CAKeyframeAnimation(keyPath: "opacity")
                 envelope.values = [0.0, 1.0, 0.86, 1.0, 0.0]
