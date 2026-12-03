@@ -145,7 +145,7 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-SHEET_W, SHEET_H = 2400, 940
+SHEET_W, SHEET_H = 2400, 840
 FRAME_W, FRAME_H = 540, 303
 BEZEL = 9
 SCREEN_W, SCREEN_H = FRAME_W - 2 * BEZEL, FRAME_H - 2 * BEZEL
@@ -163,29 +163,11 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
     """Seven Mac screens, one per preset, laid out as a 4-over-3 catalog page."""
     sheet = background(SHEET_W, SHEET_H).convert("RGBA")
     draw = ImageDraw.Draw(sheet)
-    margin = 64
-
-    wordmark = font(26, "Semibold")
-    x = margin
-    draw.ellipse((x, 58, x + 8, 66), fill=(56, 189, 248))
-    x += 20
-    for char in WORDMARK:
-        draw.text((x, 48), char, font=wordmark, fill=(238, 241, 246))
-        x += draw.textlength(char, font=wordmark) + 1.0
-
-    draw.text(
-        (SHEET_W - margin, 54),
-        "Seven presets for AI coding agents",
-        font=font(19, "Regular"),
-        fill=(120, 128, 140),
-        anchor="ra",
-    )
-    draw.line((margin, 104, SHEET_W - margin, 104), fill=(28, 32, 39), width=1)
 
     # Four screens on the first row, three centred beneath them.
     top_columns, bottom_columns = 4, 3
     gap_x, row_gap = 32, 72
-    start_y = 148
+    start_y = 52
 
     # One wallpaper for all seven screens: dark, with two soft colour fields.
     wallpaper = Image.new("RGBA", (SCREEN_W, SCREEN_H))
