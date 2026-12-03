@@ -368,17 +368,12 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
         y = start_y + row * (FRAME_H + row_gap)
         sheet.paste(frame, (x, y), frame)
 
-        draw.rounded_rectangle(
-            (x, y + FRAME_H + scaled(37), x + scaled(4), y + FRAME_H + scaled(51)),
-            radius=scaled(2),
-            fill=preset["colors"][0],
-        )
         draw.text(
-            (x + scaled(16), y + FRAME_H + scaled(30)),
+            (x + FRAME_W // 2, y + FRAME_H + scaled(28)),
             preset["name"],
             font=font(scaled(38), "Semibold"),
             fill=(240, 243, 248),
-            anchor="la",
+            anchor="ma",
         )
 
     sheet.convert("RGB").save(out_path)
