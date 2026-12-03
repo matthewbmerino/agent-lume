@@ -9,7 +9,7 @@ private func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
-private let version = "1.3.2"
+private let version = "1.3.3"
 
 /// Session id used by `agent-lume awake` leases.
 private func defaultSessionID() -> String {

@@ -3,6 +3,29 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [1.3.3]
+
+### Fixed
+
+- **Antigravity intermediate background yields in `calm` mode (`HookPayload.swift`).**
+  Suppresses `Stop` hook payloads carrying an explicit boolean `"fullyIdle": false`
+  (or `"fully_idle": false`) so Antigravity no longer glows prematurely while
+  background commands or subagents are still running. Real completions
+  (`"fullyIdle": true`), `ERROR`, `approval`, and `lively` mode continue to glow.
+- **Hermes multi-profile `state.db` fallback & active delegation awareness
+  (`HookPayload.swift`).**
+  - `HermesSessionLookup.candidateStateDBURLs` now falls back to scanning
+    `<hermesRoot>/profiles/*/state.db` (staying hermetic for custom `HERMES_HOME`
+    roots), catching profile-scoped subagents and crons even when `profile` is
+    omitted from the hook payload.
+  - `HermesSessionLookup.lookup` now checks on the same read-only SQLite
+    connection for unfinished child rows in `sessions` (`ended_at IS NULL`) and
+    in-flight rows in `async_delegations` (`completed_at IS NULL`, non-terminal
+    `state`, 1-hour staleness bound), suppressing intermediate parent turns in
+    `calm` mode until delegated work finishes.
+  - Direct payload inspection now also checks `platform` and `turn_origin` /
+    `origin` (such as `background_review`).
+
 ## [1.3.2]
 
 ### Added
