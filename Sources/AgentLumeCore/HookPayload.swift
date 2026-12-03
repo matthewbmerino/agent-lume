@@ -227,19 +227,54 @@ public enum DelegationFilter {
             }
         }
 
+        if canonicalPreset != "error",
+           isWaitingOnBackgroundTasks(payload: payload) {
+            return "calm:background-tasks-active"
+        }
+
         if speaker == "hermes",
            let payload, !payload.isEmpty,
-           let reason = hermesSessionSuppressionReason(payload: payload, environment: environment) {
+           let reason = hermesSessionSuppressionReason(
+               payload: payload,
+               preset: canonicalPreset,
+               environment: environment
+           ) {
             return reason
         }
         return nil
     }
 
+    /// True when a hook payload (such as Antigravity `Stop`) explicitly signals that
+    /// background tasks or subagents are still running (`"fullyIdle": false`).
+    public static func isWaitingOnBackgroundTasks(payload: Data?) -> Bool {
+        guard let payload,
+              !payload.isEmpty,
+              let dict = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else {
+            return false
+        }
+        let extra = dict["extra"] as? [String: Any] ?? [:]
+        for container in [dict, extra] {
+            for key in ["fullyIdle", "fully_idle"] {
+                if let raw = container[key], isExplicitFalse(raw) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private static func isExplicitFalse(_ raw: Any) -> Bool {
+        guard let number = raw as? NSNumber else { return false }
+        return CFGetTypeID(number) == CFBooleanGetTypeID() && !number.boolValue
+    }
+
     /// Inspects a Hermes hook payload (and, when executed inside a long-lived Hermes
     /// gateway daemon that lacks caller env vars, performs a read-only `state.db` lookup
-    /// by `session_id`) to suppress automated / delegated / subagent sessions in calm mode.
+    /// by `session_id`) to suppress automated / delegated / subagent sessions and
+    /// intermediate parent turns while async delegations are still running in calm mode.
     private static func hermesSessionSuppressionReason(
         payload: Data,
+        preset: String,
         environment: [String: String]
     ) -> String? {
         guard let dict = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else {
@@ -250,10 +285,20 @@ public enum DelegationFilter {
         if nonEmptyString(extra["kanban_task_id"]) != nil || nonEmptyString(dict["kanban_task_id"]) != nil {
             return "calm:hermes-kanban"
         }
-        if let payloadSource = nonEmptyString(extra["source"]) ?? nonEmptyString(dict["source"]) {
-            let normalized = payloadSource.lowercased()
-            if HermesSessionLookup.automatedSources.contains(normalized) {
-                return "calm:hermes-\(normalized)"
+        for key in ["source", "platform"] {
+            if let value = nonEmptyString(extra[key]) ?? nonEmptyString(dict[key]) {
+                let normalized = value.lowercased()
+                if HermesSessionLookup.automatedSources.contains(normalized) {
+                    return "calm:hermes-\(normalized)"
+                }
+            }
+        }
+        for key in ["turn_origin", "origin"] {
+            if let value = nonEmptyString(extra[key]) ?? nonEmptyString(dict[key]) {
+                let normalized = value.lowercased()
+                if HermesSessionLookup.automatedOrigins.contains(normalized) {
+                    return "calm:hermes-\(normalized)"
+                }
             }
         }
 
@@ -276,6 +321,9 @@ public enum DelegationFilter {
         if HermesSessionLookup.automatedSources.contains(normalizedSource) {
             return "calm:hermes-\(normalizedSource)"
         }
+        if preset != "error", info.hasActiveDelegations {
+            return "calm:hermes-delegations-active"
+        }
         return nil
     }
 
@@ -297,10 +345,12 @@ public enum DelegationFilter {
 public struct HermesSessionInfo: Equatable {
     public var source: String
     public var parentSessionId: String?
+    public var hasActiveDelegations: Bool
 
-    public init(source: String, parentSessionId: String? = nil) {
+    public init(source: String, parentSessionId: String? = nil, hasActiveDelegations: Bool = false) {
         self.source = source
         self.parentSessionId = parentSessionId
+        self.hasActiveDelegations = hasActiveDelegations
     }
 }
 
@@ -322,8 +372,20 @@ public enum HermesSessionLookup {
         "vulcan_delegate",
     ]
 
+    /// Turn origins that represent internal background passes (such as post-turn
+    /// memory/skill reviews) reusing an interactive session id.
+    public static let automatedOrigins: Set<String> = automatedSources.union([
+        "background_review",
+    ])
+
+    /// Max age for an uncompleted child session or async delegation to still count
+    /// as live (prevents an orphaned row from a past crash from muting a session forever).
+    static let activeDelegationMaxAgeSeconds: TimeInterval = 3600
+
     /// Candidate `state.db` locations in priority order (`HERMES_HOME` first, then
-    /// named profile home if applicable, then default `~/.hermes/state.db`).
+    /// named profile home if applicable, then root `state.db`, then sibling profiles
+    /// under `<hermesRoot>/profiles/*/state.db` so multiplexed gateway sessions are
+    /// found even when `profile` is omitted from the hook payload).
     public static func candidateStateDBURLs(
         profile: String? = nil,
         environment: [String: String] = ProcessInfo.processInfo.environment
@@ -335,14 +397,28 @@ public enum HermesSessionLookup {
             if seen.insert(path).inserted { urls.append(url) }
         }
 
+        let home = environment["HOME"] ?? NSHomeDirectory()
+        let defaultHermesRoot = URL(fileURLWithPath: home, isDirectory: true)
+            .appendingPathComponent(".hermes", isDirectory: true)
+
+        let hermesRoot: URL
         if let rawHome = environment["HERMES_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
            !rawHome.isEmpty {
             let expanded = (rawHome as NSString).expandingTildeInPath
-            appendUnique(URL(fileURLWithPath: expanded, isDirectory: true).appendingPathComponent("state.db"))
+            let homeURL = URL(fileURLWithPath: expanded, isDirectory: true).standardizedFileURL
+            appendUnique(homeURL.appendingPathComponent("state.db"))
+            // If HERMES_HOME points inside `<root>/profiles/<name>`, derive `<root>`
+            // so sibling profile DBs and the root DB stay discoverable while keeping
+            // custom temp roots hermetic in tests.
+            let parent = homeURL.deletingLastPathComponent()
+            if parent.lastPathComponent == "profiles" {
+                hermesRoot = parent.deletingLastPathComponent()
+            } else {
+                hermesRoot = homeURL
+            }
+        } else {
+            hermesRoot = defaultHermesRoot
         }
-
-        let home = environment["HOME"] ?? NSHomeDirectory()
-        let hermesRoot = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent(".hermes", isDirectory: true)
 
         if let profile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
            !profile.isEmpty,
@@ -357,8 +433,19 @@ public enum HermesSessionLookup {
             )
         }
 
-        if environment["HERMES_HOME"] == nil {
-            appendUnique(hermesRoot.appendingPathComponent("state.db"))
+        appendUnique(hermesRoot.appendingPathComponent("state.db"))
+
+        let profilesDir = hermesRoot.appendingPathComponent("profiles", isDirectory: true)
+        if let entries = try? FileManager.default.contentsOfDirectory(
+            at: profilesDir,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) {
+            for entry in entries.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let isDir = (try? entry.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                guard isDir else { continue }
+                appendUnique(entry.appendingPathComponent("state.db"))
+            }
         }
         return urls
     }
@@ -380,7 +467,11 @@ public enum HermesSessionLookup {
         return nil
     }
 
-    public static func lookup(sessionId: String, at dbURL: URL) -> HermesSessionInfo? {
+    public static func lookup(
+        sessionId: String,
+        at dbURL: URL,
+        now: Date = Date()
+    ) -> HermesSessionInfo? {
         guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
 
         var db: OpaquePointer?
@@ -414,6 +505,83 @@ public enum HermesSessionLookup {
             let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
-        return HermesSessionInfo(source: source, parentSessionId: parent)
+        let cutoff = now.timeIntervalSince1970 - activeDelegationMaxAgeSeconds
+        let activeDelegations = hasActiveChildWork(sessionId: sessionId, cutoffEpoch: cutoff, in: db)
+        return HermesSessionInfo(
+            source: source,
+            parentSessionId: parent,
+            hasActiveDelegations: activeDelegations
+        )
+    }
+
+    /// True when `sessionId` currently owns an unfinished child session or an
+    /// in-flight `async_delegations` row newer than `cutoffEpoch`. Missing tables
+    /// or columns on older/minimal schemas fail open (`false`).
+    private static func hasActiveChildWork(
+        sessionId: String,
+        cutoffEpoch: Double,
+        in db: OpaquePointer
+    ) -> Bool {
+        let childSQL = """
+            SELECT 1 FROM sessions
+            WHERE parent_session_id = ?1
+              AND ended_at IS NULL
+              AND started_at >= ?2
+            LIMIT 1;
+            """
+        if queryReturnsRow(sql: childSQL, sessionId: sessionId, cutoffEpoch: cutoffEpoch, in: db) {
+            return true
+        }
+
+        let asyncFullSQL = """
+            SELECT 1 FROM async_delegations
+            WHERE (parent_session_id = ?1 OR origin_ui_session_id = ?1 OR origin_session_id = ?1)
+              AND completed_at IS NULL
+              AND LOWER(COALESCE(state, '')) NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'error', 'expired')
+              AND updated_at >= ?2
+            LIMIT 1;
+            """
+        if let matched = tryQueryReturnsRow(sql: asyncFullSQL, sessionId: sessionId, cutoffEpoch: cutoffEpoch, in: db) {
+            return matched
+        }
+
+        // Older Hermes schemas omit `origin_session_id`.
+        let asyncLegacySQL = """
+            SELECT 1 FROM async_delegations
+            WHERE (parent_session_id = ?1 OR origin_ui_session_id = ?1)
+              AND completed_at IS NULL
+              AND LOWER(COALESCE(state, '')) NOT IN ('completed', 'failed', 'cancelled', 'canceled', 'error', 'expired')
+              AND updated_at >= ?2
+            LIMIT 1;
+            """
+        return queryReturnsRow(sql: asyncLegacySQL, sessionId: sessionId, cutoffEpoch: cutoffEpoch, in: db)
+    }
+
+    private static func queryReturnsRow(
+        sql: String,
+        sessionId: String,
+        cutoffEpoch: Double,
+        in db: OpaquePointer
+    ) -> Bool {
+        tryQueryReturnsRow(sql: sql, sessionId: sessionId, cutoffEpoch: cutoffEpoch, in: db) ?? false
+    }
+
+    private static func tryQueryReturnsRow(
+        sql: String,
+        sessionId: String,
+        cutoffEpoch: Double,
+        in db: OpaquePointer
+    ) -> Bool? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt, 1, sessionId, -1, transient) == SQLITE_OK,
+              sqlite3_bind_double(stmt, 2, cutoffEpoch) == SQLITE_OK else {
+            return false
+        }
+        return sqlite3_step(stmt) == SQLITE_ROW
     }
 }

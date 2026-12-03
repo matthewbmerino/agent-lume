@@ -2093,6 +2093,197 @@ public enum TestSpec {
             t.expect(!urls.contains { $0.path.contains("escape") }, "unsafe profile name ignored")
         },
 
+        TestCase("antigravityFullyIdleCalmSuppression") { t in
+            func payload(_ obj: [String: Any]) -> Data {
+                (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+            }
+
+            let pendingBg = payload([
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false,
+                "conversationId": "conv-root-1",
+            ])
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "antigravity", sourceAgent: "antigravity", environment: [:], payload: pendingBg),
+                "calm:background-tasks-active",
+                "Antigravity Stop with fullyIdle=false is suppressed in calm mode"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .lively, preset: "antigravity", sourceAgent: "antigravity", environment: [:], payload: pendingBg),
+                "Antigravity Stop with fullyIdle=false still glows in lively mode"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "error", sourceAgent: "antigravity", environment: [:], payload: pendingBg),
+                "Antigravity ERROR still breaks through even when fullyIdle=false"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "approval", sourceAgent: "antigravity", environment: [:], payload: pendingBg),
+                "approval still breaks through when fullyIdle=false"
+            )
+
+            let snakePending = payload(["terminationReason": "NO_TOOL_CALL", "fully_idle": false])
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "antigravity", sourceAgent: "antigravity", environment: [:], payload: snakePending),
+                "calm:background-tasks-active",
+                "snake_case fully_idle=false is also suppressed in calm mode"
+            )
+
+            let idleTrue = payload(["terminationReason": "NO_TOOL_CALL", "fullyIdle": true])
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "antigravity", sourceAgent: "antigravity", environment: [:], payload: idleTrue),
+                "Antigravity Stop with fullyIdle=true glows normally in calm mode"
+            )
+
+            let omittedIdle = payload(["terminationReason": "NO_TOOL_CALL"])
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "antigravity", sourceAgent: "antigravity", environment: [:], payload: omittedIdle),
+                "Antigravity Stop without fullyIdle glows normally"
+            )
+
+            let numericZero = payload(["terminationReason": "NO_TOOL_CALL", "fullyIdle": 0])
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "antigravity", sourceAgent: "antigravity", environment: [:], payload: numericZero),
+                "integer 0 does not false-positive as boolean false"
+            )
+        },
+
+        TestCase("hermesCalmModeProfileScanAndActiveDelegations") { t in
+            let tempHome = makeTempDir("hermes-calm-delegations")
+            defer { removeTempDir(tempHome) }
+
+            let rootDir = tempHome.appendingPathComponent(".hermes", isDirectory: true)
+            let bettingDir = rootDir.appendingPathComponent("profiles/betting", isDirectory: true)
+            let deskDir = rootDir.appendingPathComponent("profiles/desk", isDirectory: true)
+            try? FileManager.default.createDirectory(at: bettingDir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: deskDir, withIntermediateDirectories: true)
+
+            let now = Date().timeIntervalSince1970
+            let recent = now - 30
+            let stale = now - 7200
+
+            func execSQL(_ dbURL: URL, _ sql: String) -> Bool {
+                var db: OpaquePointer?
+                guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db else {
+                    if let db { sqlite3_close(db) }
+                    return false
+                }
+                defer { sqlite3_close(db) }
+                return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+            }
+
+            let rootDB = rootDir.appendingPathComponent("state.db")
+            let bettingDB = bettingDir.appendingPathComponent("state.db")
+            let deskDB = deskDir.appendingPathComponent("state.db")
+
+            t.expect(execSQL(rootDB, """
+                CREATE TABLE sessions (
+                    id TEXT PRIMARY KEY,
+                    source TEXT NOT NULL,
+                    parent_session_id TEXT,
+                    started_at REAL NOT NULL,
+                    ended_at REAL
+                );
+                CREATE TABLE async_delegations (
+                    delegation_id TEXT PRIMARY KEY,
+                    origin_session TEXT NOT NULL DEFAULT '',
+                    origin_ui_session_id TEXT NOT NULL DEFAULT '',
+                    origin_session_id TEXT,
+                    parent_session_id TEXT,
+                    state TEXT NOT NULL,
+                    dispatched_at REAL NOT NULL,
+                    completed_at REAL,
+                    updated_at REAL NOT NULL
+                );
+                INSERT INTO sessions VALUES ('parent-child-active', 'local', NULL, \(recent), NULL);
+                INSERT INTO sessions VALUES ('child-running', 'subagent', 'parent-child-active', \(recent), NULL);
+                INSERT INTO sessions VALUES ('parent-async-active', 'local', NULL, \(recent), NULL);
+                INSERT INTO async_delegations VALUES ('deleg-1', '', '', 'parent-async-active', 'parent-async-active', 'running', \(recent), NULL, \(recent));
+                INSERT INTO sessions VALUES ('parent-async-done', 'local', NULL, \(recent), NULL);
+                INSERT INTO async_delegations VALUES ('deleg-2', '', '', 'parent-async-done', 'parent-async-done', 'completed', \(recent), \(recent), \(recent));
+                INSERT INTO sessions VALUES ('parent-stale-orphan', 'local', NULL, \(recent), NULL);
+                INSERT INTO sessions VALUES ('child-stale', 'subagent', 'parent-stale-orphan', \(stale), NULL);
+                INSERT INTO async_delegations VALUES ('deleg-stale', '', '', 'parent-stale-orphan', 'parent-stale-orphan', 'running', \(stale), NULL, \(stale));
+            """), "created root DB with active/completed/stale delegations")
+
+            t.expect(execSQL(bettingDB, """
+                CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, parent_session_id TEXT);
+                INSERT INTO sessions VALUES ('20261203_153108_539012', 'subagent', 'local-betting-parent');
+            """), "created betting profile DB")
+
+            t.expect(execSQL(deskDB, """
+                CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, parent_session_id TEXT);
+                INSERT INTO sessions VALUES ('local-desk-cron-1', 'cron', NULL);
+            """), "created desk profile DB")
+
+            func payload(_ obj: [String: Any]) -> Data {
+                (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+            }
+
+            // Default gateway env without profile hint still discovers betting & desk profile DBs.
+            let defaultEnv = ["HOME": tempHome.path, "HERMES_HOME": rootDir.path]
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "20261203_153108_539012"])),
+                "calm:nested-subagent",
+                "profile fallback scan suppresses betting subagent even when profile is omitted"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "local-desk-cron-1"])),
+                "calm:hermes-cron",
+                "profile fallback scan suppresses desk cron even when profile is omitted"
+            )
+
+            // HERMES_HOME pointing to a profile still discovers sibling profiles & root DB.
+            let bettingEnv = ["HOME": tempHome.path, "HERMES_HOME": bettingDir.path]
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: bettingEnv, payload: payload(["session_id": "local-desk-cron-1"])),
+                "calm:hermes-cron",
+                "profile HERMES_HOME still discovers sibling profile DB"
+            )
+
+            // Parent with active child session or in-flight async delegation stays silent in calm mode.
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "parent-child-active"])),
+                "calm:hermes-delegations-active",
+                "parent with unfinished child session suppressed in calm mode"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "parent-async-active"])),
+                "calm:hermes-delegations-active",
+                "parent with in-flight async delegation suppressed in calm mode"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "error", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "parent-async-active"])),
+                "parent error breaks through even when async delegation is active"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .lively, preset: "hermes", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "parent-async-active"])),
+                "parent glows in lively mode even when async delegation is active"
+            )
+
+            // Completed delegations and stale (>1h) orphans do NOT mute the parent.
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "parent-async-done"])),
+                "parent glows once async delegations are completed"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: defaultEnv, payload: payload(["session_id": "parent-stale-orphan"])),
+                "stale (>1h) orphaned rows do not permanently mute parent"
+            )
+
+            // Payload platform & turn_origin direct hints work without DB.
+            let noDBEnv = ["HOME": tempHome.appendingPathComponent("empty").path]
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: noDBEnv, payload: payload(["extra": ["platform": "cron"]])),
+                "calm:hermes-cron",
+                "payload extra.platform=cron suppresses directly"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: noDBEnv, payload: payload(["extra": ["turn_origin": "background_review"]])),
+                "calm:hermes-background_review",
+                "payload extra.turn_origin=background_review suppresses directly"
+            )
+        },
+
         // MARK: - v1.3.0 display geometry & macOS etiquette (hermetic)
 
         TestCase("displayGeometryNotchedMacBook") { t in
