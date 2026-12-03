@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import SQLite3
 import AgentLumeCore
 
 /// The single source of truth for behaviour tests. XCTest and the swiftc
@@ -1942,7 +1943,185 @@ public enum TestSpec {
             t.equal(runner.execute(livelyReq), 0, "lively notify exits 0")
             t.expect(deferred, "lively mode proceeds to defer/draw")
         },
+
+        TestCase("hermesGatewayCalmModeSuppression") { t in
+            let tempHome = makeTempDir("hermes-gateway-calm")
+            defer { removeTempDir(tempHome) }
+
+            let defaultHermesDir = tempHome.appendingPathComponent(".hermes", isDirectory: true)
+            let bettingHermesDir = defaultHermesDir.appendingPathComponent("profiles/betting", isDirectory: true)
+            try? FileManager.default.createDirectory(at: defaultHermesDir, withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: bettingHermesDir, withIntermediateDirectories: true)
+
+            let defaultDB = defaultHermesDir.appendingPathComponent("state.db")
+            let bettingDB = bettingHermesDir.appendingPathComponent("state.db")
+
+            t.expect(
+                createHermesTestDB(
+                    at: defaultDB,
+                    rows: [
+                        ("local-oneshot-1", "oneshot", nil),
+                        ("local-cron-1", "cron", nil),
+                        ("sub-worker-1", "subagent", "local-oneshot-1"),
+                        ("child-desktop-1", "desktop", "local-parent-1"),
+                        ("local-desktop-1", "desktop", nil),
+                        ("local-cli-1", "cli", nil),
+                        ("local-interactive-1", "local", nil),
+                        ("local-telegram-1", "telegram", nil),
+                    ]
+                ),
+                "created temp default state.db"
+            )
+            t.expect(
+                createHermesTestDB(
+                    at: bettingDB,
+                    rows: [
+                        ("local-betting-oneshot", "oneshot", nil),
+                    ]
+                ),
+                "created temp betting profile state.db"
+            )
+
+            // Gateway daemon environment: NO ANTIGRAVITY_AGENT or outer orchestrator env vars.
+            let gatewayEnv = [
+                "HOME": tempHome.path,
+                "HERMES_HOME": defaultHermesDir.path,
+            ]
+
+            func payload(_ obj: [String: Any]) -> Data {
+                (try? JSONSerialization.data(withJSONObject: obj)) ?? Data()
+            }
+
+            // Delegated oneshot via gateway is suppressed in calm mode (both completion and error).
+            let oneshotPayload = payload([
+                "hook_event_name": "on_session_end",
+                "session_id": "local-oneshot-1",
+                "profile": "default",
+                "extra": ["completed": true, "failed": false, "interrupted": false, "platform": "local"],
+            ])
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: oneshotPayload),
+                "calm:hermes-oneshot",
+                "gateway oneshot completion suppressed in calm mode"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "error", sourceAgent: "hermes", environment: gatewayEnv, payload: oneshotPayload),
+                "calm:hermes-oneshot",
+                "gateway oneshot error suppressed in calm mode"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .lively, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: oneshotPayload),
+                "gateway oneshot glows in lively mode"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "approval", sourceAgent: "hermes", environment: gatewayEnv, payload: oneshotPayload),
+                "approval still breaks through in calm mode"
+            )
+
+            // Cron and subagent sessions are suppressed in calm mode.
+            let cronPayload = payload(["session_id": "local-cron-1", "extra": ["completed": true]])
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: cronPayload),
+                "calm:hermes-cron",
+                "gateway cron suppressed in calm mode"
+            )
+            let subagentPayload = payload(["session_id": "sub-worker-1", "extra": ["completed": true]])
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: subagentPayload),
+                "calm:nested-subagent",
+                "gateway subagent with parent_session_id suppressed in calm mode"
+            )
+            let childDesktopPayload = payload(["session_id": "child-desktop-1", "extra": ["completed": true]])
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: childDesktopPayload),
+                "calm:nested-subagent",
+                "any child session with parent_session_id suppressed in calm mode"
+            )
+
+            // Real interactive Hermes sessions still glow normally in calm mode.
+            for interactiveId in ["local-desktop-1", "local-cli-1", "local-interactive-1", "local-telegram-1"] {
+                let interactivePayload = payload(["session_id": interactiveId, "extra": ["completed": true]])
+                t.isNil(
+                    DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: interactivePayload),
+                    "interactive Hermes session '\(interactiveId)' glows in calm mode"
+                )
+            }
+
+            // Profile fallback when multiplexed gateway keeps HERMES_HOME at default root.
+            let bettingPayload = payload([
+                "session_id": "local-betting-oneshot",
+                "profile": "betting",
+                "extra": ["completed": true],
+            ])
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: bettingPayload),
+                "calm:hermes-oneshot",
+                "named profile state.db resolves under ~/.hermes/profiles/<profile>"
+            )
+
+            // Direct payload hints (kanban_task_id, parent_session_id, source) work even without DB.
+            let emptyEnv = ["HOME": tempHome.appendingPathComponent("no-hermes").path]
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: emptyEnv, payload: payload(["extra": ["kanban_task_id": "task-42"]])),
+                "calm:hermes-kanban",
+                "kanban_task_id suppresses directly from payload"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: emptyEnv, payload: payload(["extra": ["parent_session_id": "p-1"]])),
+                "calm:nested-subagent",
+                "parent_session_id suppresses directly from payload"
+            )
+            t.equal(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: emptyEnv, payload: payload(["extra": ["source": "oneshot"]])),
+                "calm:hermes-oneshot",
+                "payload source=oneshot suppresses directly"
+            )
+
+            // Missing DB or unknown session_id fails open cleanly.
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: emptyEnv, payload: payload(["session_id": "unknown-id"])),
+                "missing state.db fails open"
+            )
+            t.isNil(
+                DelegationFilter.suppressionReason(mode: .calm, preset: "hermes", sourceAgent: "hermes", environment: gatewayEnv, payload: payload(["session_id": "not-in-db"])),
+                "unknown session_id fails open"
+            )
+
+            // Path traversal profile names are ignored.
+            let urls = HermesSessionLookup.candidateStateDBURLs(profile: "../escape", environment: ["HOME": tempHome.path])
+            t.expect(!urls.contains { $0.path.contains("escape") }, "unsafe profile name ignored")
+        },
     ]
+
+    private static func createHermesTestDB(at url: URL, rows: [(String, String, String?)]) -> Bool {
+        var db: OpaquePointer?
+        guard sqlite3_open_v2(url.path, &db, SQLITE_OPEN_CREATE | SQLITE_OPEN_READWRITE, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return false
+        }
+        defer { sqlite3_close(db) }
+        let createSQL = "CREATE TABLE sessions (id TEXT PRIMARY KEY, source TEXT NOT NULL, parent_session_id TEXT);"
+        guard sqlite3_exec(db, createSQL, nil, nil, nil) == SQLITE_OK else { return false }
+
+        let insertSQL = "INSERT INTO sessions (id, source, parent_session_id) VALUES (?1, ?2, ?3);"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK, let stmt else { return false }
+        defer { sqlite3_finalize(stmt) }
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        for (id, source, parent) in rows {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_text(stmt, 1, id, -1, transient)
+            sqlite3_bind_text(stmt, 2, source, -1, transient)
+            if let parent {
+                sqlite3_bind_text(stmt, 3, parent, -1, transient)
+            } else {
+                sqlite3_bind_null(stmt, 3)
+            }
+            guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+        }
+        return true
+    }
 
     // MARK: - Setup fixtures (hermetic: every path comes from a temp home)
 

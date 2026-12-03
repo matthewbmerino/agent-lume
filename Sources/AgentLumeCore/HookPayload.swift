@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 
 public enum HookKind: String, Equatable {
     case antigravityStop
@@ -171,6 +172,7 @@ public enum DelegationFilter {
         if let payload,
            !payload.isEmpty,
            let dict = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] {
+            let extra = dict["extra"] as? [String: Any] ?? [:]
             if let event = (dict["hook_event_name"] as? String) ?? (dict["event"] as? String),
                event.lowercased().contains("subagent") {
                 return true
@@ -178,7 +180,9 @@ public enum DelegationFilter {
             if let isSubagent = dict["isSubagent"] as? Bool, isSubagent {
                 return true
             }
-            if let parent = dict["parentConversationId"] as? String, !parent.isEmpty {
+            if nonEmptyString(dict["parentConversationId"]) != nil
+                || nonEmptyString(dict["parent_session_id"]) != nil
+                || nonEmptyString(extra["parent_session_id"]) != nil {
                 return true
             }
             if let conversationId = dict["conversationId"] as? String,
@@ -209,18 +213,200 @@ public enum DelegationFilter {
             return "calm:nested-subagent"
         }
 
+        let speaker = Preset.canonicalName(sourceAgent ?? canonicalPreset)
         if let outer = outerOrchestrator(environment: environment) {
-            let speaker = Preset.canonicalName(sourceAgent ?? canonicalPreset)
             if speaker != outer && speaker != "custom" {
                 return "calm:delegated-by-\(outer)"
             }
         }
+
+        if speaker == "hermes",
+           let payload, !payload.isEmpty,
+           let reason = hermesSessionSuppressionReason(payload: payload, environment: environment) {
+            return reason
+        }
         return nil
+    }
+
+    /// Inspects a Hermes hook payload (and, when executed inside a long-lived Hermes
+    /// gateway daemon that lacks caller env vars, performs a read-only `state.db` lookup
+    /// by `session_id`) to suppress automated / delegated / subagent sessions in calm mode.
+    private static func hermesSessionSuppressionReason(
+        payload: Data,
+        environment: [String: String]
+    ) -> String? {
+        guard let dict = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any] else {
+            return nil
+        }
+        let extra = dict["extra"] as? [String: Any] ?? [:]
+
+        if nonEmptyString(extra["kanban_task_id"]) != nil || nonEmptyString(dict["kanban_task_id"]) != nil {
+            return "calm:hermes-kanban"
+        }
+        if let payloadSource = nonEmptyString(extra["source"]) ?? nonEmptyString(dict["source"]) {
+            let normalized = payloadSource.lowercased()
+            if HermesSessionLookup.automatedSources.contains(normalized) {
+                return "calm:hermes-\(normalized)"
+            }
+        }
+
+        guard let sessionId = nonEmptyString(dict["session_id"]) ?? nonEmptyString(extra["session_id"]) else {
+            return nil
+        }
+        let profile = nonEmptyString(dict["profile"]) ?? nonEmptyString(extra["profile"])
+        guard let info = HermesSessionLookup.lookup(
+            sessionId: sessionId,
+            profile: profile,
+            environment: environment
+        ) else {
+            return nil
+        }
+
+        if let parent = info.parentSessionId, !parent.isEmpty {
+            return "calm:nested-subagent"
+        }
+        let normalizedSource = info.source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if HermesSessionLookup.automatedSources.contains(normalizedSource) {
+            return "calm:hermes-\(normalizedSource)"
+        }
+        return nil
+    }
+
+    private static func nonEmptyString(_ raw: Any?) -> String? {
+        guard let text = raw as? String else { return nil }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 
     private static func hasValue(_ raw: String?) -> Bool {
         guard let raw else { return false }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         return !trimmed.isEmpty && trimmed != "0" && trimmed.lowercased() != "false"
+    }
+}
+
+// MARK: - Hermes gateway session lookup
+
+public struct HermesSessionInfo: Equatable {
+    public var source: String
+    public var parentSessionId: String?
+
+    public init(source: String, parentSessionId: String? = nil) {
+        self.source = source
+        self.parentSessionId = parentSessionId
+    }
+}
+
+public enum HermesSessionLookup {
+    /// Non-interactive / delegated / automated Hermes session sources that should stay
+    /// silent in `calm` mode (interactive human chats like `desktop`, `gui`, `cli`,
+    /// `local`, `telegram`, etc. continue to glow).
+    public static let automatedSources: Set<String> = [
+        "oneshot",
+        "subagent",
+        "cron",
+        "kanban",
+        "tool",
+        "webhook",
+        "push",
+        "api_server",
+        "acp",
+        "hermes_flow",
+        "vulcan_delegate",
+    ]
+
+    /// Candidate `state.db` locations in priority order (`HERMES_HOME` first, then
+    /// named profile home if applicable, then default `~/.hermes/state.db`).
+    public static func candidateStateDBURLs(
+        profile: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [URL] {
+        var urls: [URL] = []
+        var seen: Set<String> = []
+        func appendUnique(_ url: URL) {
+            let path = url.standardizedFileURL.path
+            if seen.insert(path).inserted { urls.append(url) }
+        }
+
+        if let rawHome = environment["HERMES_HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawHome.isEmpty {
+            let expanded = (rawHome as NSString).expandingTildeInPath
+            appendUnique(URL(fileURLWithPath: expanded, isDirectory: true).appendingPathComponent("state.db"))
+        }
+
+        let home = environment["HOME"] ?? NSHomeDirectory()
+        let hermesRoot = URL(fileURLWithPath: home, isDirectory: true).appendingPathComponent(".hermes", isDirectory: true)
+
+        if let profile = profile?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !profile.isEmpty,
+           profile.lowercased() != "default",
+           !profile.contains("/"),
+           !profile.contains("..") {
+            appendUnique(
+                hermesRoot
+                    .appendingPathComponent("profiles", isDirectory: true)
+                    .appendingPathComponent(profile, isDirectory: true)
+                    .appendingPathComponent("state.db")
+            )
+        }
+
+        if environment["HERMES_HOME"] == nil {
+            appendUnique(hermesRoot.appendingPathComponent("state.db"))
+        }
+        return urls
+    }
+
+    /// Read-only primary-key lookup in Hermes's `state.db`. Fails open (`nil`) if the DB
+    /// is absent, unreadable, locked, or the session is not present.
+    public static func lookup(
+        sessionId: String,
+        profile: String? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> HermesSessionInfo? {
+        let trimmedId = sessionId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedId.isEmpty else { return nil }
+        for url in candidateStateDBURLs(profile: profile, environment: environment) {
+            if let info = lookup(sessionId: trimmedId, at: url) {
+                return info
+            }
+        }
+        return nil
+    }
+
+    public static func lookup(sessionId: String, at dbURL: URL) -> HermesSessionInfo? {
+        guard FileManager.default.fileExists(atPath: dbURL.path) else { return nil }
+
+        var db: OpaquePointer?
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX
+        guard sqlite3_open_v2(dbURL.path, &db, flags, nil) == SQLITE_OK, let db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(db) }
+
+        sqlite3_busy_timeout(db, 100)
+
+        let sql = "SELECT source, parent_session_id FROM sessions WHERE id = ?1 LIMIT 1;"
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        guard sqlite3_bind_text(stmt, 1, sessionId, -1, transient) == SQLITE_OK else {
+            return nil
+        }
+        guard sqlite3_step(stmt) == SQLITE_ROW else {
+            return nil
+        }
+
+        let source = sqlite3_column_text(stmt, 0).map { String(cString: $0) } ?? ""
+        let parentRaw = sqlite3_column_text(stmt, 1).map { String(cString: $0) }
+        let parent = parentRaw.flatMap { value -> String? in
+            let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        return HermesSessionInfo(source: source, parentSessionId: parent)
     }
 }

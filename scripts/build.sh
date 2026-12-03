@@ -40,6 +40,7 @@ FRAMEWORKS=(
   -framework QuartzCore
   -framework Metal
   -framework IOKit
+  -lsqlite3
 )
 
 SWIFT_FLAGS=(-O -swift-version 5)

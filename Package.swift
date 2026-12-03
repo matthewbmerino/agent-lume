@@ -18,6 +18,7 @@ let package = Package(
                 .linkedFramework("QuartzCore"),
                 .linkedFramework("Metal"),
                 .linkedFramework("IOKit"),
+                .linkedLibrary("sqlite3"),
             ]
         ),
         .executableTarget(name: "AgentLume", dependencies: ["AgentLumeCore"], path: "Sources/agent-lume"),

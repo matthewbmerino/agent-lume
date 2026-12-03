@@ -23,6 +23,7 @@ FRAMEWORKS=(
   -framework QuartzCore
   -framework Metal
   -framework IOKit
+  -lsqlite3
 )
 
 mkdir -p "$WORK"
