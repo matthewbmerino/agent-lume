@@ -145,7 +145,7 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-SHEET_W, SHEET_H = 2400, 840
+SHEET_W, SHEET_H = 2400, 872
 FRAME_W, FRAME_H = 540, 303
 BEZEL = 9
 SCREEN_W, SCREEN_H = FRAME_W - 2 * BEZEL, FRAME_H - 2 * BEZEL
@@ -166,7 +166,7 @@ def make_sheet(presets: list[dict], frames_dir: Path, out_path: Path) -> None:
 
     # Four screens on the first row, three centred beneath them.
     top_columns, bottom_columns = 4, 3
-    gap_x, row_gap = 32, 72
+    gap_x, row_gap = 32, 104
     start_y = 52
 
     # One wallpaper for all seven screens: dark, with two soft colour fields.
