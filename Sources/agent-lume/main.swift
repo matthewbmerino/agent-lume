@@ -9,7 +9,7 @@ private func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
-private let version = "1.3.0"
+private let version = "1.3.1"
 
 /// Session id used by `agent-lume awake` leases.
 private func defaultSessionID() -> String {
@@ -29,6 +29,32 @@ private func secondsAgo(_ createdAt: Double) -> String {
     if seconds < 60 { return "\(seconds)s ago" }
     if seconds < 3600 { return "\(seconds / 60)m ago" }
     return "\(seconds / 3600)h ago"
+}
+
+/// The login LaunchAgent shares the setup table's column layout.
+private func loginChangeLine(_ change: SetupChange, home: URL) -> String {
+    let name = "login".padding(toLength: 12, withPad: " ", startingAt: 0)
+    let status = change.status.rawValue.padding(toLength: 10, withPad: " ", startingAt: 0)
+    var line = "  \(name)\(status)\(SetupFormat.shorten(change.path, homeDir: home))"
+    if let detail = change.detail, !detail.isEmpty { line += " — \(detail)" }
+    return line
+}
+
+private func bootAgentList(_ agents: [SetupAgent]) -> String {
+    agents.isEmpty ? "none" : agents.map { $0.rawValue }.joined(separator: ", ")
+}
+
+private func bootAwakeLine(_ report: BootReport, dryRun: Bool) -> String {
+    var parts: [String] = []
+    if report.cleanedStaleAwakePID { parts.append(dryRun ? "would sweep stale pid" : "stale pid swept") }
+    if report.cleanedExpiredAwakeStore { parts.append(dryRun ? "would clear expired leases" : "expired leases cleared") }
+    return parts.isEmpty ? "clean" : parts.joined(separator: "; ")
+}
+
+private func bootRevisitLine(_ report: BootReport) -> String {
+    guard report.pendingRevisitCount > 0 else { return "queue empty" }
+    let queue = "\(report.pendingRevisitCount) pending"
+    return report.startedRevisitWatcher ? "\(queue); watcher started" : queue
 }
 
 // Parse first so even --help/--dry-run paths are cheap and side-effect free.
@@ -300,12 +326,16 @@ case let .setup(options):
         executablePath: Detacher.executablePath()
     )
     let manager = SetupManager(homeDir: home, binaryPath: binary, dryRun: options.dryRun)
+    let loginManager = LoginAgentManager(homeDir: home, binaryPath: binary, dryRun: options.dryRun)
     let installed = manager.detectedAgents()
 
     var targets = options.agents
     if targets.isEmpty { targets = installed }
 
-    if targets.isEmpty {
+    // An install with nothing to install is a dead end, but removal must stay
+    // reachable once the agent directories are gone — that is exactly when
+    // people uninstall, and otherwise the login LaunchAgent is orphaned.
+    if targets.isEmpty && !options.remove {
         let looked = SetupAgent.allCases.map { "\($0.rawValue) (~/\($0.detectionPath))" }
         print("agent-lume setup")
         print("")
@@ -383,11 +413,25 @@ case let .setup(options):
     }
 
     print("")
+    var loginChange: SetupChange?
+    if options.remove {
+        // Unload first so launchd never re-runs a job whose plist is gone.
+        if !options.dryRun && loginManager.isInstalled() {
+            Launchctl.bootout(plistURL: loginManager.plistURL)
+        }
+        let change = loginManager.remove()
+        if change.status != .absent { loginChange = change }
+    } else if !options.noLogin {
+        loginChange = loginManager.install(agents: options.agents)
+    }
     let outcomes = options.remove ? manager.remove(agents: targets) : manager.install(agents: targets)
     for outcome in outcomes {
         for change in outcome.changes {
             print(SetupFormat.changeLine(agent: outcome.agent, change: change, homeDir: home))
         }
+    }
+    if let loginChange {
+        print(loginChangeLine(loginChange, home: home))
     }
 
     let configured = outcomes.filter { $0.isConfigured }.map { $0.agent }
@@ -411,6 +455,48 @@ case let .setup(options):
        !NSScreen.screens.isEmpty,
        !Detacher.isAlreadyDetached() {
         _ = Detacher.respawn(arguments: ["notify", "--agent", first.rawValue, "--mode", "lively", "--detach"])
+    }
+    exit(0)
+
+case let .boot(options):
+    // Runs from launchd at login: silent on stdout unless asked to explain.
+    let loaded = ConfigLoader.load(from: ConfigLoader.defaultConfigURL())
+    if options.verbose, let warning = loaded.warning { PulseLog.warn(warning) }
+    let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    let stateDir = StateDirectory.defaultURL()
+    let binary = SetupManager.resolveBinaryPath(
+        override: options.binary,
+        homeDir: home,
+        executablePath: Detacher.executablePath()
+    )
+    let idle = loaded.config.resolvedRevisitIdleSeconds
+    let maxWait = loaded.config.resolvedRevisitMaxWaitSeconds
+    let bootRunner = BootRunner(
+        homeDir: home,
+        stateDir: stateDir,
+        binaryPath: binary,
+        config: loaded.config,
+        dryRun: options.dryRun,
+        startRevisitWatcher: {
+            Detacher.respawn(arguments: ["revisit", "watch", "--idle", "\(idle)", "--max-wait", "\(maxWait)"])
+        }
+    )
+    let report = bootRunner.run(explicitAgents: options.agents)
+
+    if options.dryRun || options.verbose {
+        print("agent-lume boot")
+        print("")
+        print("  binary      \(binary)")
+        print("  healed      \(bootAgentList(report.healedAgents))")
+        print("  unchanged   \(bootAgentList(report.unchangedAgents))")
+        if !report.skippedAgents.isEmpty {
+            print("  skipped     \(bootAgentList(report.skippedAgents))")
+        }
+        print("  awake       \(bootAwakeLine(report, dryRun: options.dryRun))")
+        print("  revisit     \(bootRevisitLine(report))")
+        if options.dryRun {
+            print("  dry run     nothing will be written")
+        }
     }
     exit(0)
 

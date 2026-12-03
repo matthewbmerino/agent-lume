@@ -45,6 +45,17 @@ public struct SetupOptions: Equatable {
     public var binary: String?
     /// Optional mode to write during setup (nil prompts interactively or keeps default/existing).
     public var mode: NotificationMode?
+    /// Skip installing the macOS login self-heal LaunchAgent.
+    public var noLogin: Bool = false
+    public init() {}
+}
+
+public struct BootOptions: Equatable {
+    /// Empty means auto-heal every detected agent.
+    public var agents: [SetupAgent] = []
+    public var dryRun: Bool = false
+    public var verbose: Bool = false
+    public var binary: String?
     public init() {}
 }
 
@@ -81,6 +92,7 @@ public enum CLICommand: Equatable {
     case notify(NotifyOptions)
     case showcase(ShowcaseOptions)
     case setup(SetupOptions)
+    case boot(BootOptions)
     case mode(NotificationMode?)
     case hook(HookCLIKind, dryRun: Bool)
     case revisit(RevisitAction)
@@ -115,6 +127,7 @@ public enum CLIParser {
       agent-lume notify --agent <antigravity|hermes|claude|codex|grok|gemini|approval|error|custom> [options]
       agent-lume showcase [--agent <name>] [--colors <csv>] [--display <all|cursor|main>]
       agent-lume setup [claude|antigravity|codex|hermes ...] [options]
+      agent-lume boot [claude|antigravity|codex|hermes ...] [--dry-run] [--verbose]
       agent-lume mode [calm|lively]
       agent-lume hook-agy [--dry-run]
       agent-lume hook-hermes [--dry-run]
@@ -176,11 +189,21 @@ public enum CLIParser {
       --binary <path>      Hook command to write (default: this executable)
       --mode <calm|lively> Set notification mode without prompting (default: calm)
       --no-preview         Skip the celebratory aura
+      --no-login           Skip installing the macOS login self-heal LaunchAgent
     SETUP EXAMPLES
       agent-lume setup
       agent-lume setup claude codex --yes
       agent-lume setup --mode lively --yes
       agent-lume setup --remove
+
+    BOOT
+      agent-lume boot [agent ...]   Re-wire hooks, drop stale awake state and
+                                    resume pending glows after a login. Runs
+                                    silently and exits; installed automatically
+                                    as the com.agent-lume.login LaunchAgent.
+      --dry-run            Print the plan, write nothing
+      --verbose, -v        Print the report even when nothing changed
+      --binary <path>      Binary path to wire (default: this executable)
 
     MODE
       agent-lume mode                Show the active mode (calm or lively)
@@ -215,6 +238,8 @@ public enum CLIParser {
             return .showcase(try parseShowcase(args))
         case "setup":
             return .setup(try parseSetup(args))
+        case "boot":
+            return .boot(try parseBoot(args))
         case "mode":
             return .mode(try parseMode(args))
         case "hook-agy":
@@ -324,10 +349,39 @@ public enum CLIParser {
             case "--no-preview":
                 options.noPreview = true
                 index += 1
+            case "--no-login":
+                options.noLogin = true
+                index += 1
             case "--binary", "--path":
                 options.binary = try value(args, &index, flag: flag)
             case "--mode":
                 options.mode = try notificationMode(args, &index, flag: flag)
+            default:
+                if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
+                guard let agent = SetupAgent.resolve(flag) else {
+                    throw CLIError.unknownAgent(flag)
+                }
+                if !options.agents.contains(agent) { options.agents.append(agent) }
+                index += 1
+            }
+        }
+        return options
+    }
+
+    private static func parseBoot(_ args: [String]) throws -> BootOptions {
+        var options = BootOptions()
+        var index = 0
+        while index < args.count {
+            let flag = args[index]
+            switch flag {
+            case "--dry-run", "--dryrun":
+                options.dryRun = true
+                index += 1
+            case "--verbose", "-v":
+                options.verbose = true
+                index += 1
+            case "--binary", "--path":
+                options.binary = try value(args, &index, flag: flag)
             default:
                 if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
                 guard let agent = SetupAgent.resolve(flag) else {

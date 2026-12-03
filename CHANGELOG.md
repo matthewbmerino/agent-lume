@@ -3,6 +3,27 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [1.3.1]
+
+### Added
+
+- **Always-ready macOS login self-heal (`LoginAgent.swift`, `agent-lume boot`).**
+  `agent-lume setup` now automatically installs a lightweight one-shot
+  `~/Library/LaunchAgents/com.agent-lume.login.plist` (`RunAtLoad = true`, `Aqua`,
+  no `KeepAlive`, opt out via `--no-login`; cleanly unloaded and deleted by
+  `agent-lume setup --remove`). On every macOS login or reboot it runs
+  `agent-lume boot` (~30 ms, exits immediately) to heal drifted or wiped hooks,
+  pick up newly added Hermes profiles, clear stale pre-reboot `awake` state
+  safely under locks, and resume any unexpired `revisit` glow.
+
+### Fixed
+
+- **Homebrew Cellar path stabilization (`Setup.swift`).** When `agent-lume` runs
+  from a Homebrew Cellar path (`/opt/homebrew/Cellar/agent-lume/<ver>/bin/agent-lume`),
+  `setup` and `boot` now write the stable `/opt/homebrew/bin/agent-lume` symlink
+  so `brew upgrade` never leaves hooks or LaunchAgents pointing at a deleted
+  version directory.
+
 ## [1.3.0]
 
 ### Added

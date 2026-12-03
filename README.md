@@ -44,7 +44,7 @@ agent-lume setup           # auto-detects Claude Code, Antigravity, Codex & Herm
 agent-lume setup --remove  # cleanly remove hooks anytime
 ```
 
-`setup` merges into each agent's own config, leaves existing hooks alone, backs each file up to `.bak-agent-lume`, and lets you pick **`calm`** (default) or **`lively`** mode. Add `--dry-run` to preview without writing, `--mode lively --yes` for non-interactive setup, or name agents explicitly: `agent-lume setup claude codex`.
+`setup` merges into each agent's own config, leaves existing hooks alone, backs each file up to `.bak-agent-lume`, installs a lightweight one-shot login LaunchAgent (`com.agent-lume.login`) so hooks self-heal automatically after every reboot without keeping a resident daemon running, and lets you pick **`calm`** (default) or **`lively`** mode. Add `--dry-run` to preview without writing, `--no-login` to skip the LaunchAgent, `--mode lively --yes` for non-interactive setup, or name agents explicitly: `agent-lume setup claude codex`.
 
 ## Calm vs. lively mode
 
@@ -163,7 +163,7 @@ Configs written by v1.1.0 keep working untouched.
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 67 cases, 898 assertions
+./scripts/test.sh              # 71 cases, 990 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 

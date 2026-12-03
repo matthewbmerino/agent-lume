@@ -2315,6 +2315,328 @@ public enum TestSpec {
             t.equal(MetalAuraLayout.uniformsStride % 16, 0, "stride is 16-byte aligned")
             t.equal(48 + 8 * 16, 176, "eight float4 colours follow the 48-byte prologue")
         },
+
+        // MARK: - v1.3.1 login self-heal (hermetic)
+
+        TestCase("setupStabilizesHomebrewCellarPath") { t in
+            // Temp roots live under /var, itself a symlink to /private/var, so
+            // full-path equality needs a pre-resolved root.
+            let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            let home = root.appendingPathComponent("agent-lume-homebrew-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: home) }
+
+            let prefix = home.appendingPathComponent("opt/homebrew", isDirectory: true)
+            let cellar = prefix.appendingPathComponent("Cellar/agent-lume/1.3.1/bin/agent-lume")
+            try? FileManager.default.createDirectory(at: cellar.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? "#!/bin/sh\nexit 0\n".write(to: cellar, atomically: true, encoding: .utf8)
+
+            let stable = prefix.appendingPathComponent("bin/agent-lume")
+            try? FileManager.default.createDirectory(at: stable.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? FileManager.default.createSymbolicLink(
+                atPath: stable.path,
+                withDestinationPath: "../Cellar/agent-lume/1.3.1/bin/agent-lume"
+            )
+
+            t.equal(
+                SetupManager.resolveBinaryPath(homeDir: home, executablePath: cellar.path),
+                stable.path,
+                "a Cellar binary resolves to the stable prefix/bin symlink"
+            )
+            t.equal(SetupManager.stabilizeHomebrewPath(cellar.path), stable.path, "stabilize returns the symlink path")
+
+            // An explicit --binary override always wins verbatim.
+            t.equal(
+                SetupManager.resolveBinaryPath(override: cellar.path, homeDir: home, executablePath: "/usr/bin/agent-lume"),
+                cellar.path,
+                "override beats the running executable and is never stabilized"
+            )
+            t.equal(
+                SetupManager.resolveBinaryPath(override: "/opt/bin/agent-lume", homeDir: home, executablePath: cellar.path),
+                "/opt/bin/agent-lume",
+                "override is written literally"
+            )
+            t.equal(
+                SetupManager.resolveBinaryPath(override: stable.path, homeDir: home, executablePath: "/usr/bin/agent-lume"),
+                stable.path,
+                "a symlinked override stays on the stable link instead of collapsing into the Cellar"
+            )
+
+            // Without a live stable symlink the Cellar path is the only option.
+            try? FileManager.default.removeItem(at: stable)
+            t.equal(
+                SetupManager.resolveBinaryPath(homeDir: home, executablePath: cellar.path),
+                cellar.path,
+                "a missing stable symlink leaves the Cellar path alone"
+            )
+            t.equal(SetupManager.stabilizeHomebrewPath(cellar.path), cellar.path, "no dangling rewrite")
+
+            // Only `<prefix>/bin/agent-lume` tails are stabilized.
+            t.equal(
+                SetupManager.stabilizeHomebrewPath("\(prefix.path)/Cellar/agent-lume/1.3.1/libexec/agent-lume"),
+                "\(prefix.path)/Cellar/agent-lume/1.3.1/libexec/agent-lume",
+                "non-bin tails are untouched"
+            )
+            t.equal(
+                SetupManager.stabilizeHomebrewPath("/usr/local/bin/agent-lume"),
+                "/usr/local/bin/agent-lume",
+                "non-Cellar paths are untouched"
+            )
+            t.equal(
+                SetupManager.stabilizeHomebrewPath("/opt/homebrew/Cellar/other-tool/1.0/bin/agent-lume"),
+                "/opt/homebrew/Cellar/other-tool/1.0/bin/agent-lume",
+                "another formula's Cellar is untouched"
+            )
+        },
+
+        TestCase("loginAgentPlistRenderAndLifecycle") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            let binary = "/opt/homebrew/bin/agent-lume"
+
+            guard let data = try? LoginAgent.renderPlist(binaryPath: binary),
+                  let object = try? PropertyListSerialization.propertyList(from: data, format: nil),
+                  let plist = object as? [String: Any] else {
+                t.expect(false, "the login plist did not render as a property list")
+                return
+            }
+            t.equal(plist["Label"] as? String, "com.agent-lume.login", "label")
+            t.equal(plist["RunAtLoad"] as? Bool, true, "RunAtLoad is true")
+            t.isNil(plist["KeepAlive"], "no KeepAlive: the job must not restart")
+            t.equal(plist["LimitLoadToSessionType"] as? String, "Aqua", "Aqua GUI session only")
+            t.equal(plist["ProcessType"] as? String, "Background", "background process type")
+            t.equal(plist["Nice"] as? Int, 10, "nice 10")
+            t.equal(plist["ProgramArguments"] as? [String], [binary, "boot"], "empty agents boot the auto-heal path")
+
+            let text = String(decoding: data, as: UTF8.self)
+            t.expect(text.hasPrefix("<?xml"), "rendered as XML, not hand-built text")
+            t.expect(!text.contains("KeepAlive"), "KeepAlive appears nowhere in the plist")
+
+            guard let scopedData = try? LoginAgent.renderPlist(binaryPath: binary, agents: [.codex, .claude, .codex]),
+                  let scopedObject = try? PropertyListSerialization.propertyList(from: scopedData, format: nil),
+                  let scoped = scopedObject as? [String: Any] else {
+                t.expect(false, "the scoped login plist did not render")
+                return
+            }
+            t.equal(
+                scoped["ProgramArguments"] as? [String],
+                [binary, "boot", "claude", "codex"],
+                "explicit agents are deduplicated into canonical order"
+            )
+
+            let plistURL = LoginAgent.plistURL(homeDir: home)
+            let dry = LoginAgentManager(homeDir: home, binaryPath: binary, dryRun: true)
+            t.expect(!dry.isInstalled(), "nothing installed yet")
+            t.equal(dry.install().status, .created, "dry run reports the plist it would create")
+            t.expect(!FileManager.default.fileExists(atPath: plistURL.path), "dry run wrote nothing")
+
+            let manager = LoginAgentManager(homeDir: home, binaryPath: binary)
+            t.equal(manager.install().status, .created, "first install creates the plist")
+            t.expect(manager.isInstalled(), "plist exists")
+            let attributes = try? FileManager.default.attributesOfItem(atPath: plistURL.path)
+            t.equal((attributes?[.posixPermissions] as? NSNumber)?.intValue, 0o644, "plist is mode 0644")
+            t.equal(manager.install().status, .unchanged, "a byte-identical re-install is a no-op")
+
+            let moved = LoginAgentManager(homeDir: home, binaryPath: "/usr/local/bin/agent-lume")
+            t.equal(moved.install().status, .updated, "a new binary rewrites the plist")
+            t.equal(manager.install(agents: [.claude]).status, .updated, "a narrower agent set rewrites the plist")
+            guard let rewritten = try? Data(contentsOf: plistURL),
+                  let rewrittenObject = try? PropertyListSerialization.propertyList(from: rewritten, format: nil),
+                  let rewrittenPlist = rewrittenObject as? [String: Any] else {
+                t.expect(false, "the rewritten plist is unreadable")
+                return
+            }
+            t.equal(
+                rewrittenPlist["ProgramArguments"] as? [String],
+                [binary, "boot", "claude"],
+                "the plist follows the binary and agent set it was installed with"
+            )
+
+            t.equal(dry.remove().status, .removed, "dry run reports the removal")
+            t.expect(manager.isInstalled(), "dry run kept the plist")
+            t.equal(manager.remove().status, .removed, "real remove deletes the plist")
+            t.expect(!manager.isInstalled(), "plist gone")
+            t.equal(manager.remove().status, .absent, "removing again reports absent")
+            t.equal(dry.remove().status, .absent, "dry run on a missing plist reports absent")
+        },
+
+        TestCase("bootRunnerHealsDriftedHooksAndStaleState") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            let stateDir = makeTempDir("boot-state")
+            defer { removeTempDir(stateDir) }
+            let binary = "/opt/agent-lume"
+            let now = Date().timeIntervalSince1970
+
+            writeHome(".claude/settings.json", "{\n  \"model\": \"opus\"\n}\n", in: home)
+            writeHome(
+                ".gemini/config/hooks.json",
+                """
+                {
+                  "other-tool": { "Stop": [ { "type": "command", "command": "echo hi", "timeout": 1 } ] },
+                  "agent-lume": { "Stop": [ { "type": "command", "command": "~/.local/bin/agent-lume hook-agy", "timeout": 5 } ] }
+                }
+
+                """,
+                in: home
+            )
+            makeDirectory(".codex", in: home)
+            writeHome(
+                ".hermes/config.yaml",
+                "model: hermes\n\nhooks:\n  on_session_end:\n    - command: \"/opt/agent-lume hook-hermes\"\n      timeout: 5\n",
+                in: home
+            )
+            writeHome(
+                ".hermes/shell-hooks-allowlist.json",
+                "{\n  \"approvals\": [\n    { \"event\": \"on_session_end\", \"command\": \"/opt/agent-lume hook-hermes\" }\n  ]\n}\n",
+                in: home
+            )
+
+            let pidURL = stateDir.appendingPathComponent(AwakeController.pidFileName)
+            let store = AwakeLeaseStore(directory: stateDir)
+            let queue = PendingQueue(directory: stateDir)
+            let expiredLeases = "[\n  { \"session\": \"pre-reboot\", \"createdAt\": 1000, \"expiresAt\": 1060, \"minBatteryPercent\": 20 }\n]\n"
+            try? "424242".write(to: pidURL, atomically: true, encoding: .utf8)
+            try? expiredLeases.write(to: store.fileURL, atomically: true, encoding: .utf8)
+            try? queue.record(
+                PendingAura(agent: "claude", colorHex: "#D97757", colors: ["#D97757"], durationMs: 2200, createdAt: now),
+                maxWaitSeconds: 3600,
+                now: now
+            )
+
+            func treeSnapshot(_ root: URL) -> [String: Data] {
+                var files: [String: Data] = [:]
+                guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else {
+                    return files
+                }
+                for case let url as URL in walker {
+                    let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+                    files[url.path] = isDirectory ? Data("<dir>".utf8) : ((try? Data(contentsOf: url)) ?? Data())
+                }
+                return files
+            }
+
+            let homeBefore = treeSnapshot(home)
+            let stateBefore = treeSnapshot(stateDir)
+
+            let dry = BootRunner(homeDir: home, stateDir: stateDir, binaryPath: binary, dryRun: true)
+            let dryReport = dry.run()
+            t.equal(dryReport.healedAgents, [.claude, .antigravity, .codex], "dry run reports the drifted agents")
+            t.equal(dryReport.unchangedAgents, [.hermes], "hermes is already wired")
+            t.equal(dryReport.skippedAgents, [], "nothing skipped")
+            t.expect(dryReport.cleanedStaleAwakePID, "dry run spots the stale awake.pid")
+            t.expect(dryReport.cleanedExpiredAwakeStore, "dry run spots the expired lease store")
+            t.equal(dryReport.pendingRevisitCount, 1, "the surviving glow is counted")
+            t.expect(!dryReport.startedRevisitWatcher, "dry run never spawns the watcher")
+            t.equal(treeSnapshot(home), homeBefore, "dry run wrote nothing under the temp home")
+            t.equal(treeSnapshot(stateDir), stateBefore, "dry run wrote nothing to the state directory")
+
+            var watcherSpawns = 0
+            let real = BootRunner(homeDir: home, stateDir: stateDir, binaryPath: binary) {
+                watcherSpawns += 1
+                return true
+            }
+            let report = real.run()
+            t.equal(report.healedAgents, [.claude, .antigravity, .codex], "the real run heals the same agents")
+            t.equal(report.unchangedAgents, [.hermes], "hermes stays untouched")
+            t.expect(report.cleanedStaleAwakePID, "stale awake.pid swept")
+            t.expect(report.cleanedExpiredAwakeStore, "expired leases cleared")
+            t.equal(report.pendingRevisitCount, 1, "the pending glow survives the sweep")
+            t.expect(report.startedRevisitWatcher, "the replay watcher is resumed")
+            t.equal(watcherSpawns, 1, "exactly one watcher spawn")
+
+            let hooksText = readHome(".gemini/config/hooks.json", in: home) ?? ""
+            t.expect(hooksText.contains("/opt/agent-lume hook-agy"), "hooks.json now points at the absolute binary")
+            t.expect(!hooksText.contains("~/.local/bin"), "the tilde path is gone")
+            t.expect(hooksText.contains("other-tool"), "foreign hook keys survive the repair")
+            t.expect((readHome(".claude/settings.json", in: home) ?? "").contains("notify --agent claude"), "claude Stop hook wired")
+            t.expect((readHome(".codex/config.toml", in: home) ?? "").contains("notify = ["), "codex notify wired")
+            t.expect(!FileManager.default.fileExists(atPath: pidURL.path), "stale awake.pid removed")
+            t.expect(!FileManager.default.fileExists(atPath: store.fileURL.path), "expired lease store removed")
+            t.equal(queue.all(maxWaitSeconds: 3600).count, 1, "the pending glow is still queued")
+
+            let again = real.run()
+            t.equal(again.healedAgents, [], "a second boot heals nothing")
+            t.equal(again.unchangedAgents.count, 4, "all four agents are wired")
+            t.expect(!again.cleanedStaleAwakePID, "no stale pid on the second boot")
+            t.expect(!again.cleanedExpiredAwakeStore, "no expired store on the second boot")
+
+            // A live holder owns awake.lock: none of its files may be touched.
+            try? "12345".write(to: pidURL, atomically: true, encoding: .utf8)
+            try? expiredLeases.write(to: store.fileURL, atomically: true, encoding: .utf8)
+            let lockURL = stateDir.appendingPathComponent(AwakeController.lockName)
+            let descriptor = open(lockURL.path, O_CREAT | O_RDWR, 0o644)
+            guard descriptor >= 0 else { t.expect(false, "awake lock opened"); return }
+            t.equal(flock(descriptor, LOCK_EX | LOCK_NB), 0, "the test takes the awake lock")
+            let busy = real.run()
+            t.expect(!busy.cleanedStaleAwakePID, "no sweep while a holder owns the awake lock")
+            t.expect(!busy.cleanedExpiredAwakeStore, "no lease clear while a holder owns the awake lock")
+            t.expect(FileManager.default.fileExists(atPath: pidURL.path), "awake.pid survives a live holder")
+            t.expect(FileManager.default.fileExists(atPath: store.fileURL.path), "the lease store survives a live holder")
+            flock(descriptor, LOCK_UN)
+            close(descriptor)
+
+            // An explicit agent subset only touches the agents it names.
+            writeHome(".codex/config.toml", "model = \"gpt-5\"\n", in: home)
+            let driftedCodex = readHome(".codex/config.toml", in: home)
+            let scoped = real.run(explicitAgents: [.claude])
+            t.equal(scoped.healedAgents, [], "a scoped boot heals nothing new for claude")
+            t.equal(scoped.unchangedAgents, [.claude], "only the named agent is consulted")
+            t.equal(scoped.skippedAgents, [], "nothing skipped")
+            t.equal(readHome(".codex/config.toml", in: home), driftedCodex, "codex is untouched by a scoped boot")
+        },
+
+        TestCase("cliParsingBootAndSetupNoLogin") { t in
+            t.equal(try? CLIParser.parse(["boot"]), .boot(BootOptions()), "bare boot auto-heals everything")
+
+            if case let .boot(dry)? = try? CLIParser.parse(["boot", "--dry-run", "--verbose"]) {
+                t.expect(dry.dryRun, "boot --dry-run")
+                t.expect(dry.verbose, "boot --verbose")
+                t.equal(dry.agents, [], "no agent subset")
+                t.isNil(dry.binary, "no binary override")
+            } else {
+                t.expect(false, "boot --dry-run --verbose did not parse")
+            }
+
+            if case let .boot(scoped)? = try? CLIParser.parse(["boot", "claude", "agy", "--binary", "/opt/bin/agent-lume"]) {
+                t.equal(scoped.agents, [.claude, .antigravity], "positional agents resolve through aliases")
+                t.equal(scoped.binary, "/opt/bin/agent-lume", "boot --binary")
+                t.expect(!scoped.dryRun && !scoped.verbose, "flags default off")
+            } else {
+                t.expect(false, "scoped boot did not parse")
+            }
+
+            if case let .boot(deduped)? = try? CLIParser.parse(["boot", "codex", "chatgpt", "codex"]) {
+                t.equal(deduped.agents, [.codex], "duplicate agents collapse")
+            } else {
+                t.expect(false, "deduplicating boot did not parse")
+            }
+
+            if case let .boot(short)? = try? CLIParser.parse(["boot", "-v"]) {
+                t.expect(short.verbose, "boot -v")
+            } else {
+                t.expect(false, "boot -v did not parse")
+            }
+
+            if case let .setup(noLogin)? = try? CLIParser.parse(["setup", "--no-login", "--yes"]) {
+                t.expect(noLogin.noLogin, "setup --no-login")
+                t.expect(noLogin.assumeYes, "setup --no-login --yes")
+            } else {
+                t.expect(false, "setup --no-login did not parse")
+            }
+            if case let .setup(plain)? = try? CLIParser.parse(["setup", "--yes"]) {
+                t.expect(!plain.noLogin, "the login agent is installed by default")
+            } else {
+                t.expect(false, "plain setup --yes did not parse")
+            }
+
+            t.throwsError({ _ = try CLIParser.parse(["boot", "--wat"]) }, "boot rejects unknown flags")
+            t.throwsError({ _ = try CLIParser.parse(["boot", "frobnicate"]) }, "boot rejects unknown agents")
+            t.throwsError({ _ = try CLIParser.parse(["boot", "--binary"]) }, "boot rejects a missing binary value")
+            t.throwsError({ _ = try CLIParser.parse(["setup", "--no-login", "frobnicate"]) }, "setup still rejects unknown agents")
+
+            t.expect(CLIParser.usageText.contains("agent-lume boot"), "usage documents boot")
+            t.expect(CLIParser.usageText.contains("--no-login"), "usage documents --no-login")
+        },
     ]
 
     private static func createHermesTestDB(at url: URL, rows: [(String, String, String?)]) -> Bool {

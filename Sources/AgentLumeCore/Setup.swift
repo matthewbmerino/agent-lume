@@ -915,12 +915,38 @@ public struct SetupManager {
     ) -> String {
         if let override, !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let expanded = (override as NSString).expandingTildeInPath
-            return URL(fileURLWithPath: expanded).standardizedFileURL.resolvingSymlinksInPath().path
+            // Deliberately not symlink-resolved: `--binary /opt/homebrew/bin/agent-lume`
+            // must stay on the stable formula link instead of collapsing into the
+            // Cellar path that `brew upgrade` deletes.
+            return URL(fileURLWithPath: expanded).standardizedFileURL.path
         }
         if let executablePath, !executablePath.isEmpty {
-            return URL(fileURLWithPath: executablePath).standardizedFileURL.resolvingSymlinksInPath().path
+            let resolved = URL(fileURLWithPath: executablePath).standardizedFileURL.resolvingSymlinksInPath().path
+            return stabilizeHomebrewPath(resolved)
         }
         return homeDir.appendingPathComponent(".local/bin/agent-lume").path
+    }
+
+    /// `brew upgrade` deletes `Cellar/agent-lume/<version>/` wholesale, which
+    /// silently breaks every hook and LaunchAgent that points inside it. When the
+    /// resolved binary lives in a Cellar and the formula's stable
+    /// `<prefix>/bin/agent-lume` symlink resolves, prefer the stable path.
+    ///
+    /// Only the running-executable branch is stabilized: an explicit `--binary`
+    /// override is written exactly as the user gave it.
+    public static func stabilizeHomebrewPath(
+        _ resolvedPath: String,
+        fileManager: FileManager = .default
+    ) -> String {
+        let marker = "/Cellar/agent-lume/"
+        guard let range = resolvedPath.range(of: marker) else { return resolvedPath }
+        let prefix = String(resolvedPath[..<range.lowerBound])
+        let tail = String(resolvedPath[range.upperBound...])
+        guard !prefix.isEmpty, tail.hasSuffix("/bin/agent-lume") else { return resolvedPath }
+        let candidate = prefix + "/bin/agent-lume"
+        // fileExists follows symlinks, so this only succeeds when the stable
+        // link actually points at a binary that exists right now.
+        return fileManager.fileExists(atPath: candidate) ? candidate : resolvedPath
     }
 
     // MARK: detection
