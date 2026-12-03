@@ -85,12 +85,12 @@ def draw_wordmark(img: Image.Image) -> None:
         x += draw.textlength(char, font=face) + 3.4
 
 
-def draw_caption(img: Image.Image, title: str, subtitle: str, colors: list[str]) -> None:
+def draw_caption(img: Image.Image, title: str, colors: list[str]) -> None:
     draw = ImageDraw.Draw(img)
     swatch_w, swatch_h, gap = 30, 6, 10
     total = len(colors) * swatch_w + (len(colors) - 1) * gap
     start_x = (W - total) // 2
-    y = 792
+    y = 812
     # A dark track keeps near-black palette stops visible on the canvas.
     draw.rounded_rectangle(
         (start_x - 12, y - 7, start_x + total + 12, y + swatch_h + 7),
@@ -110,8 +110,7 @@ def draw_caption(img: Image.Image, title: str, subtitle: str, colors: list[str])
         )
         x += swatch_w + gap
 
-    draw.text((W // 2, 856), title, font=font(44, "Semibold"), fill=TEXT, anchor="mm")
-    draw.text((W // 2, 904), subtitle, font=font(22, "Regular"), fill=SUBTEXT, anchor="mm")
+    draw.text((W // 2, 876), title, font=font(44, "Semibold"), fill=TEXT, anchor="mm")
 
 
 def load_presets(binary: Path) -> list[dict]:
@@ -470,7 +469,7 @@ def main() -> None:
             cam_cx, cam_cy = W // 2, NOTCH_H // 2
             nd.ellipse((cam_cx - 6, cam_cy - 6, cam_cx + 6, cam_cy + 6), fill=(18, 22, 30, 255))
             nd.ellipse((cam_cx - 2, cam_cy - 2, cam_cx + 2, cam_cy + 2), fill=(44, 60, 88, 255))
-            draw_caption(img, preset["name"], preset["subtitle"], preset["colors"])
+            draw_caption(img, preset["name"], preset["colors"])
             draw_wordmark(img)
             img.convert("RGB").save(labeled_dir / f"{index:04d}.png")
             index += 1
