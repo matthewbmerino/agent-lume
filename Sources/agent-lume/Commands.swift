@@ -6,6 +6,9 @@ import AgentLumeCore
 // Command bodies for `agent-lume`. main.swift only parses and dispatches; every
 // verb keeps its own exit codes and stdout/stderr streams here.
 
+/// The one version string: `main.swift`'s `--version` and `status` both read it.
+let agentLumeVersion = "1.5.0"
+
 /// Prints `agent-lume: <message>` plus the usage block, then exits. The exit code
 /// defaults to 2 (usage error); runtime failures pass 1.
 func fail(_ message: String, code: Int32 = 2) -> Never {
@@ -67,7 +70,7 @@ private func bootRevisitLine(_ report: BootReport) -> String {
 
 /// Paints a queued glow under the cross-process lease, so a replay can never
 /// stack on top of a live `--hold`.
-private func replayGlow(_ item: PendingAura) {
+private func replayGlow(_ item: PendingAura, hapticsEnabled: Bool, shape: AuraShape) {
     let coordinator = AuraCoordinator(directory: StateDirectory.defaultURL())
     guard case .claimed = coordinator.acquire(agent: item.agent, hold: false) else {
         PulseLog.debug("revisit: yielded to a higher-priority active aura")
@@ -79,13 +82,17 @@ private func replayGlow(_ item: PendingAura) {
             colorHex: item.colorHex,
             colors: item.colors,
             durationMs: item.durationMs,
-            display: item.display
+            display: item.display,
+            agent: item.agent,
+            motionStyle: AuraMotionStyle.resolve(preset: item.agent),
+            hapticsEnabled: hapticsEnabled,
+            shape: PendingAura.replayShape(for: item.shape ?? shape)
         )
     )
 }
 
 /// Paints one showcase aura under the same lease.
-private func showcaseGlow(_ preset: Preset, display: DisplayTarget) {
+private func showcaseGlow(_ preset: Preset, display: DisplayTarget, hapticsEnabled: Bool, shape: AuraShape) {
     let coordinator = AuraCoordinator(directory: StateDirectory.defaultURL())
     guard case .claimed = coordinator.acquire(agent: preset.name, hold: false) else {
         PulseLog.debug("showcase: yielded to a higher-priority active aura")
@@ -97,7 +104,11 @@ private func showcaseGlow(_ preset: Preset, display: DisplayTarget) {
             colorHex: preset.colorHex,
             colors: preset.colors,
             durationMs: preset.durationMs,
-            display: display
+            display: display,
+            agent: preset.name,
+            motionStyle: AuraMotionStyle.resolve(preset: preset.name),
+            hapticsEnabled: hapticsEnabled,
+            shape: shape
         )
     )
 }
@@ -124,7 +135,8 @@ func runNotify(_ options: NotifyOptions, rawArguments: [String]) -> Never {
         sourceAgent: options.source,
         display: options.display ?? loaded.config.resolvedDisplay,
         revisit: options.revisit ?? loaded.config.resolvedRevisitEnabled,
-        revisitIdleSeconds: options.revisitIdleSeconds ?? loaded.config.resolvedRevisitIdleSeconds
+        revisitIdleSeconds: options.revisitIdleSeconds ?? loaded.config.resolvedRevisitIdleSeconds,
+        shape: options.shape ?? loaded.config.resolvedShape
     ) else {
         fail("invalid --colors or --duration value")
     }
@@ -166,7 +178,12 @@ func runShowcase(_ options: ShowcaseOptions) -> Never {
         let preset = loaded.config.preset(for: name, colorsOverride: options.colors)
         print("→ \(preset.name)")
         fflush(stdout)
-        showcaseGlow(preset, display: display)
+        showcaseGlow(
+            preset,
+            display: display,
+            hapticsEnabled: loaded.config.resolvedHapticsEnabled,
+            shape: options.shape ?? loaded.config.resolvedShape
+        )
         if !CancelFlag.shared.isCancelled {
             usleep(300_000)
         }
@@ -209,7 +226,7 @@ func runRevisit(_ action: RevisitAction) -> Never {
             print("agent-lume: nothing queued")
             exit(0)
         }
-        replayGlow(item)
+        replayGlow(item, hapticsEnabled: loaded.config.resolvedHapticsEnabled, shape: loaded.config.resolvedShape)
         exit(0)
 
     case .clear:
@@ -223,7 +240,9 @@ func runRevisit(_ action: RevisitAction) -> Never {
             stateDir: stateDir,
             maxWaitSeconds: maxWaitOverride ?? maxWait,
             idleThresholdSeconds: idleOverride ?? idle,
-            onReplay: { item in replayGlow(item) }
+            onReplay: { item in
+                replayGlow(item, hapticsEnabled: loaded.config.resolvedHapticsEnabled, shape: loaded.config.resolvedShape)
+            }
         ))
     }
 }
@@ -311,6 +330,77 @@ func runAwake(_ options: AwakeOptions) -> Never {
         // No implicit TTL: the hold ends when the command exits unless --ttl caps it.
         exit(controller.runCommand(options.command, ttlSeconds: options.ttlSeconds ?? 0, minBatteryPercent: floor))
     }
+}
+
+// MARK: - run
+
+/// Wraps a long command and announces how it ended. The child owns the terminal
+/// verbatim (stdin/stdout/stderr are inherited), and its exit status is ours.
+func runCommand(_ options: RunOptions) -> Never {
+    let loaded = ConfigLoader.load(from: ConfigLoader.defaultConfigURL())
+    if let warning = loaded.warning { PulseLog.warn(warning) }
+    guard loaded.config.isKnown(options.agent) else {
+        fail("unknown agent preset '\(options.agent)'")
+    }
+
+    let outcome = LongCommandRunner().run(options)
+    if let preset = outcome.notifyPreset {
+        PulseLog.debug(String(format: "run: %.1fs → %@", outcome.elapsedSeconds, preset))
+    }
+    exit(outcome.exitCode)
+}
+
+// MARK: - status
+
+/// One agent's hook health, computed from a dry-run install: nothing is written,
+/// so `status` stays strictly read-only.
+private func hookHealth(manager: SetupManager, agent: SetupAgent) -> HookHealth {
+    guard manager.isDetected(agent) else { return .absent }
+    let changes = manager.install(agent: agent).changes
+    return changes.allSatisfy { $0.status == .unchanged } ? .intact : .drifted
+}
+
+func runStatus() -> Never {
+    let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+    let loaded = ConfigLoader.load(from: ConfigLoader.defaultConfigURL())
+    if let warning = loaded.warning { PulseLog.warn(warning) }
+    let config = loaded.config
+    let binary = SetupManager.resolveBinaryPath(
+        homeDir: home,
+        executablePath: Detacher.executablePath()
+    )
+
+    var report = StatusReport(version: agentLumeVersion, binaryPath: binary)
+    report.otherBinaries = SetupManager.otherInstalledBinaries(activeBinaryPath: binary, homeDir: home)
+    report.mode = config.resolvedMode
+    report.shape = config.resolvedShape
+    report.hapticsEnabled = TrackpadHaptics.isEnabled(configEnabled: config.resolvedHapticsEnabled)
+
+    let login = LoginAgentManager(homeDir: home, binaryPath: binary, dryRun: true)
+    report.loginPlistPath = login.isInstalled() ? login.plistURL.path : nil
+
+    if let screen = NSScreen.screens.first {
+        report.profile = DisplayProfile.from(screen: screen)
+    }
+    report.lightMode = OverlayEtiquette.liveLightMode()
+    report.lowPowerMode = OverlayEtiquette.liveLowPowerMode()
+    report.reduceMotion = OverlayEtiquette.liveReduceMotion()
+
+    let manager = SetupManager(homeDir: home, binaryPath: binary, dryRun: true)
+    report.hooks = SetupAgent.allCases.map {
+        StatusHooksEntry(agent: $0, health: hookHealth(manager: manager, agent: $0))
+    }
+
+    let stateDir = StateDirectory.defaultURL()
+    report.pendingRevisitCount = PendingQueue(directory: stateDir)
+        .all(maxWaitSeconds: config.resolvedRevisitMaxWaitSeconds)
+        .count
+    report.revisitWatcherRunning = RevisitWaiter.isWatcherRunning(stateDir: stateDir)
+    report.awakeLeaseCount = AwakeLeaseStore(directory: stateDir).activeLeases().count
+    report.power = LivePowerProvider().snapshot()
+
+    print(StatusFormatter.render(report, homeDir: home))
+    exit(0)
 }
 
 // MARK: - mode
@@ -422,7 +512,7 @@ private func makeSetupRun(options: SetupOptions) -> SetupRun {
         print("  No supported agents found in \(home.path).")
         print("  Looks for: \(looked.joined(separator: ", "))")
         print("")
-        print("  Run `agent-lume setup <claude|antigravity|codex|hermes>` to configure one anyway.")
+        print("  Run `agent-lume setup <\(SetupAgent.names)>` to configure one anyway.")
         exit(1)
     }
 

@@ -3,8 +3,6 @@ import Darwin
 import AppKit
 import AgentLumeCore
 
-let version = "1.4.0"
-
 // Parse first so even --help/--dry-run paths are cheap and side-effect free.
 let rawArguments = Array(CommandLine.arguments.dropFirst())
 let command: CLICommand
@@ -24,7 +22,7 @@ case .help:
     exit(0)
 
 case .version:
-    print("agent-lume \(version)")
+    print("agent-lume \(agentLumeVersion)")
     exit(0)
 
 case let .notify(options):
@@ -38,6 +36,12 @@ case let .revisit(action):
 
 case let .awake(options):
     runAwake(options)
+
+case let .run(options):
+    runCommand(options)
+
+case .status:
+    runStatus()
 
 case let .mode(newMode):
     runMode(newMode)

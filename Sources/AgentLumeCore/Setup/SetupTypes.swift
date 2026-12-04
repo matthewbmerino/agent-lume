@@ -1,5 +1,4 @@
 import Foundation
-import Foundation
 
 // MARK: - Agents
 
@@ -9,6 +8,9 @@ public enum SetupAgent: String, CaseIterable, Equatable {
     case antigravity
     case codex
     case hermes
+    case cursor
+    case gemini
+    case opencode
 
     public var displayName: String {
         switch self {
@@ -16,16 +18,24 @@ public enum SetupAgent: String, CaseIterable, Equatable {
         case .antigravity: return "Antigravity"
         case .codex: return "Codex CLI"
         case .hermes: return "Hermes Agent"
+        case .cursor: return "Cursor"
+        case .gemini: return "Gemini CLI"
+        case .opencode: return "OpenCode"
         }
     }
 
-    /// Directory that marks the agent as installed, relative to $HOME.
+    /// Path that marks the agent as installed, relative to $HOME. Gemini CLI is
+    /// marked by its own `settings.json`, not by `~/.gemini` alone: Antigravity
+    /// owns that directory too, and it must never be mistaken for Gemini CLI.
     public var detectionPath: String {
         switch self {
         case .claude: return ".claude"
         case .antigravity: return ".gemini/config"
         case .codex: return ".codex"
         case .hermes: return ".hermes"
+        case .cursor: return ".cursor"
+        case .gemini: return ".gemini/settings.json"
+        case .opencode: return ".config/opencode"
         }
     }
 
@@ -36,6 +46,9 @@ public enum SetupAgent: String, CaseIterable, Equatable {
         case .antigravity: return ".gemini/config/hooks.json"
         case .codex: return ".codex/config.toml"
         case .hermes: return ".hermes/config.yaml"
+        case .cursor: return ".cursor/hooks.json"
+        case .gemini: return ".gemini/settings.json"
+        case .opencode: return ".config/opencode/plugins/agent-lume.js"
         }
     }
 
@@ -48,6 +61,11 @@ public enum SetupAgent: String, CaseIterable, Equatable {
         "openai": .codex,
         "codex-cli": .codex,
         "hermes-agent": .hermes,
+        // Cursor ships a Grok-powered build under its own name.
+        "grok": .cursor,
+        "grok-build": .cursor,
+        "gemini-cli": .gemini,
+        "open-code": .opencode,
     ]
 
     public static func resolve(_ raw: String) -> SetupAgent? {
@@ -110,11 +128,15 @@ public struct SetupEdit: Equatable {
     public var text: String
     public var changed: Bool
     public var skipReason: String?
+    /// Set only by `remove` for a file agent-lume itself authored (OpenCode's
+    /// managed plugin): the whole file goes away instead of being rewritten.
+    public var deleteFile: Bool
 
-    public init(text: String, changed: Bool, skipReason: String? = nil) {
+    public init(text: String, changed: Bool, skipReason: String? = nil, deleteFile: Bool = false) {
         self.text = text
         self.changed = changed
         self.skipReason = skipReason
+        self.deleteFile = deleteFile
     }
 
     public static func noChange(_ text: String) -> SetupEdit {
@@ -123,6 +145,10 @@ public struct SetupEdit: Equatable {
 
     public static func update(_ text: String) -> SetupEdit {
         SetupEdit(text: text, changed: true)
+    }
+
+    public static func delete() -> SetupEdit {
+        SetupEdit(text: "", changed: true, deleteFile: true)
     }
 
     public static func skip(_ reason: String) -> SetupEdit {
@@ -157,6 +183,22 @@ public enum SetupCommand {
 
     public static func hermes(_ binaryPath: String) -> String {
         "\(shell(binaryPath)) hook-hermes"
+    }
+
+    /// Cursor's `stop` hook. Cursor is also distributed as Grok Build, so the
+    /// glow announces the `grok` preset (the same brand palette either way).
+    public static func cursorStop(_ binaryPath: String) -> String {
+        "\(shell(binaryPath)) notify --agent grok --detach"
+    }
+
+    /// Gemini CLI's `AfterAgent` hook: the turn finished, so glow `gemini`.
+    public static func geminiStop(_ binaryPath: String) -> String {
+        "\(shell(binaryPath)) notify --agent gemini --detach"
+    }
+
+    /// Gemini CLI's `Notification(ToolPermission)` hook.
+    public static func geminiApproval(_ binaryPath: String) -> String {
+        "\(shell(binaryPath)) notify --agent approval --detach"
     }
 
     /// Codex appends its JSON payload to the argv; the shell absorbs it.

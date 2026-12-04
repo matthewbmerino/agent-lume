@@ -226,6 +226,75 @@ extension TestSpec {
             t.expect(OverlayEtiquette.shouldReduceMotion(systemReduceMotion: true, environment: ["AGENT_LUME_REDUCE_MOTION": "junk"]), "unrecognised env value falls back to the system")
         },
 
+        // MARK: - v1.5: motion choreography & appearance
+
+        TestCase("auraMotionStyleResolution") { t in
+            t.equal(AuraMotionStyle.resolve(preset: "approval"), .approval, "approval keeps its heartbeat")
+            t.equal(AuraMotionStyle.resolve(preset: "error"), .error, "error keeps its recoil")
+            t.equal(AuraMotionStyle.resolve(preset: "claude"), .completion, "routine completions bloom from the notch")
+            t.equal(AuraMotionStyle.resolve(preset: "greenlight"), .completion, "only the morph uses the greenlight style")
+            t.equal(AuraMotionStyle.resolve(preset: "ATTENTION"), .approval, "aliases resolve first")
+            t.equal(AuraMotionStyle.resolve(preset: "custom", hold: true), .approval, "a hold is a polite waiting anchor")
+            t.equal(AuraMotionStyle.resolve(preset: "error", hold: true), .error, "a held error keeps its recoil")
+
+            // The raw values are the MSL `motionStyle` integers; they must not drift.
+            t.equal(AuraMotionStyle.completion.rawValue, 0, "completion is 0")
+            t.equal(AuraMotionStyle.approval.rawValue, 1, "approval is 1")
+            t.equal(AuraMotionStyle.error.rawValue, 2, "error is 2")
+            t.equal(AuraMotionStyle.greenlight.rawValue, 3, "greenlight is 3")
+        },
+
+        TestCase("overlayLightModeDetection") { t in
+            t.expect(OverlayEtiquette.isLightMode(environment: ["AGENT_LUME_APPEARANCE": "light"]) { false }, "light forces light")
+            t.expect(OverlayEtiquette.isLightMode(environment: ["AGENT_LUME_APPEARANCE": "AQUA"]) { false }, "aqua is light, case-insensitively")
+            t.expect(!OverlayEtiquette.isLightMode(environment: ["AGENT_LUME_APPEARANCE": "dark"]) { true }, "dark forces dark")
+            t.expect(OverlayEtiquette.isLightMode(environment: [:]) { true }, "the injected probe answers")
+            t.expect(!OverlayEtiquette.isLightMode(environment: [:]) { false }, "the injected probe can say dark")
+            t.expect(
+                OverlayEtiquette.isLightMode(environment: ["AGENT_LUME_APPEARANCE": "sepia"]) { true },
+                "an unrecognised value falls through to the probe"
+            )
+        },
+
+        TestCase("presentationFrameCoverage") { t in
+            let screens = [
+                CGRect(x: 0, y: 0, width: 1440, height: 900),
+                CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            ]
+            t.expect(
+                OverlayEtiquette.frameCoversWholeScreen(CGRect(x: 1440, y: 0, width: 1920, height: 1080), screens: screens),
+                "a full-display window counts"
+            )
+            t.expect(
+                !OverlayEtiquette.frameCoversWholeScreen(CGRect(x: 100, y: 100, width: 800, height: 600), screens: screens),
+                "a small editing window does not"
+            )
+            t.expect(
+                !OverlayEtiquette.frameCoversWholeScreen(CGRect(x: 0, y: 0, width: 1400, height: 850), screens: screens),
+                "92% coverage is below the 95% bar"
+            )
+            t.expect(
+                OverlayEtiquette.frameCoversWholeScreen(
+                    CGRect(x: 0, y: 0, width: 1400, height: 850),
+                    screens: screens,
+                    coverage: 0.9
+                ),
+                "the coverage threshold is honoured"
+            )
+            t.expect(
+                !OverlayEtiquette.frameCoversWholeScreen(.zero, screens: screens),
+                "a degenerate frame never counts"
+            )
+            t.expect(
+                !OverlayEtiquette.frameCoversWholeScreen(CGRect(x: 5000, y: 5000, width: 100, height: 100), screens: screens),
+                "a window on no screen never counts"
+            )
+            t.expect(
+                !OverlayEtiquette.frameCoversWholeScreen(CGRect(x: 0, y: 0, width: 10, height: 10), screens: []),
+                "no screens means no presentation"
+            )
+        },
+
         TestCase("edgeAuraTimingParity") { t in
             // The Metal and CoreAnimation paths must play the same clip lengths.
             t.equal(ScreenEdgeGlowActuator.playbackSeconds(300), 0.3, "a 300 ms glow stays 300 ms")
@@ -238,12 +307,23 @@ extension TestSpec {
             t.expect(!ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: true, lowPowerMode: false), "Reduce Motion freezes the ribbons")
             t.expect(!ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: false, lowPowerMode: true), "Low Power Mode freezes the ribbons")
             t.expect(!ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: true, lowPowerMode: true), "both fallbacks agree")
+
+            // A keyframe envelope needs exactly one segment curve per interval; an
+            // extra or missing curve is undefined behaviour in CoreAnimation.
+            for style in [AuraMotionStyle.completion, .approval, .error, .greenlight] {
+                let values = ScreenEdgeGlowActuator.envelopeShape(for: style).values
+                t.equal(
+                    ScreenEdgeGlowActuator.envelopeSegmentCount(for: style),
+                    values.count - 1,
+                    "\(style) envelope timing curves match its keyframe count"
+                )
+            }
         },
 
         TestCase("causticUniformsStride") { t in
-            t.equal(MetalAuraLayout.uniformsStride, 176, "CausticUniforms stride matches the MSL layout")
+            t.equal(MetalAuraLayout.uniformsStride, 192, "CausticUniforms stride matches the MSL layout")
             t.equal(MetalAuraLayout.uniformsStride % 16, 0, "stride is 16-byte aligned")
-            t.equal(48 + 8 * 16, 176, "eight float4 colours follow the 48-byte prologue")
+            t.equal(64 + 8 * 16, 192, "eight float4 colours follow the 64-byte prologue")
             let source = MetalAuraLayout.causticShaderSource
             // wave3 was dead: computed every pixel, never read. Its removal is the
             // one intentional shader change, so guard it explicitly.
@@ -262,6 +342,15 @@ extension TestSpec {
                     )
                 }
             }
+
+            // The 64-byte prologue's new fields must exist in the MSL struct too,
+            // at the offsets the Swift struct documents.
+            for declaration in ["int motionStyle", "int lightMode", "float greenlightTime"] {
+                t.expect(source.contains(declaration), "MSL declares \(declaration)")
+            }
+            t.expect(source.contains("float topDist"), "the notch-anchored topDist term exists")
+            t.expect(source.contains("u.lightMode"), "the shader branches on light mode")
+            t.expect(source.contains("u.greenlightTime"), "the shader branches on the greenlight morph")
         },
 
         TestCase("auraCoordinatorOverlapHandoff") { t in

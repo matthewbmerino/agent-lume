@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "name": "agent-lume",
+            "type": "command",
+            "command": "~/.local/bin/agent-lume notify --agent gemini --detach",
+            "timeout": 5000
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "matcher": "ToolPermission",
+        "hooks": [
+          {
+            "name": "agent-lume",
+            "type": "command",
+            "command": "~/.local/bin/agent-lume notify --agent approval --detach",
+            "timeout": 5000
+          }
+        ]
+      }
+    ]
+  }
+}

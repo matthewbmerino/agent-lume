@@ -117,10 +117,20 @@ public struct SetupManager {
     // MARK: detection
 
     public func detectedAgents() -> [SetupAgent] {
-        SetupAgent.allCases.filter { agent in
-            var isDirectory: ObjCBool = false
-            let url = homeDir.appendingPathComponent(agent.detectionPath)
-            return fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) && isDirectory.boolValue
+        SetupAgent.allCases.filter(isDetected)
+    }
+
+    /// Gemini CLI is marked by its own `settings.json` **file**: `~/.gemini`
+    /// alone belongs to Antigravity too, so an Antigravity-only user must never
+    /// be mistaken for a Gemini CLI user. Every other agent is marked by the
+    /// directory it installs into.
+    public func isDetected(_ agent: SetupAgent) -> Bool {
+        let url = homeDir.appendingPathComponent(agent.detectionPath)
+        var isDirectory: ObjCBool = false
+        guard fileManager.fileExists(atPath: url.path, isDirectory: &isDirectory) else { return false }
+        switch agent {
+        case .gemini: return !isDirectory.boolValue
+        default: return isDirectory.boolValue
         }
     }
 
@@ -177,6 +187,15 @@ public struct SetupManager {
             changes = [edit(url) { CodexConfigEditor.apply(text: $0, binaryPath: binaryPath) }]
         case .hermes:
             changes = hermesChanges(install: true)
+        case .cursor:
+            let url = homeDir.appendingPathComponent(SetupAgent.cursor.configPath)
+            changes = [edit(url) { CursorHooksEditor.apply(text: $0, binaryPath: binaryPath) }]
+        case .gemini:
+            let url = homeDir.appendingPathComponent(SetupAgent.gemini.configPath)
+            changes = [edit(url) { GeminiCLISettingsEditor.apply(text: $0, binaryPath: binaryPath) }]
+        case .opencode:
+            let url = homeDir.appendingPathComponent(SetupAgent.opencode.configPath)
+            changes = [edit(url) { OpenCodePluginEditor.apply(text: $0, binaryPath: binaryPath) }]
         }
         return outcome(agent, changes)
     }
@@ -195,6 +214,15 @@ public struct SetupManager {
             changes = [edit(url) { CodexConfigEditor.remove(text: $0) }]
         case .hermes:
             changes = hermesChanges(install: false)
+        case .cursor:
+            let url = homeDir.appendingPathComponent(SetupAgent.cursor.configPath)
+            changes = [edit(url) { CursorHooksEditor.remove(text: $0) }]
+        case .gemini:
+            let url = homeDir.appendingPathComponent(SetupAgent.gemini.configPath)
+            changes = [edit(url) { GeminiCLISettingsEditor.remove(text: $0) }]
+        case .opencode:
+            let url = homeDir.appendingPathComponent(SetupAgent.opencode.configPath)
+            changes = [edit(url) { OpenCodePluginEditor.remove(text: $0) }]
         }
         return outcome(agent, changes)
     }
@@ -223,7 +251,7 @@ public struct SetupManager {
     }
 
     private func outcome(_ agent: SetupAgent, _ changes: [SetupChange]) -> SetupAgentOutcome {
-        SetupAgentOutcome(agent: agent, detected: detectedAgents().contains(agent), changes: changes)
+        SetupAgentOutcome(agent: agent, detected: isDetected(agent), changes: changes)
     }
 
     // MARK: file IO
@@ -255,6 +283,18 @@ public struct SetupManager {
     private func persist(_ edit: SetupEdit, at url: URL, existed: Bool) -> SetupChange {
         if let reason = edit.skipReason {
             return SetupChange(path: url.path, status: .skipped, detail: reason)
+        }
+        // Whole-file removal (OpenCode's managed plugin), never a rewrite: the
+        // editor only asks for this after confirming the managed header.
+        if edit.deleteFile {
+            guard existed else { return SetupChange(path: url.path, status: .absent, detail: nil) }
+            guard !dryRun else { return SetupChange(path: url.path, status: .removed) }
+            do {
+                try fileManager.removeItem(at: url)
+            } catch {
+                return SetupChange(path: url.path, status: .skipped, detail: "could not delete: \(error.localizedDescription)")
+            }
+            return SetupChange(path: url.path, status: .removed)
         }
         if !edit.changed {
             return SetupChange(path: url.path, status: existed ? .unchanged : .absent, detail: nil)

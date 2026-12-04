@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "hooks": {
+    "stop": [
+      {
+        "command": "~/.local/bin/agent-lume notify --agent grok --detach"
+      }
+    ]
+  }
+}

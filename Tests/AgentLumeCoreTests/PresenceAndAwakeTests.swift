@@ -12,7 +12,9 @@ extension TestSpec {
         // MARK: - v1.2: display targeting
 
         TestCase("displayTargetSelection") { t in
-            t.equal(DisplayTarget.allCases.count, 3, "three targets")
+            t.equal(DisplayTarget.allCases.count, 4, "four targets")
+            t.equal(DisplayTarget.resolve("window"), .window, "window target")
+            t.equal(DisplayTarget.resolve(" WINDOW "), .window, "window trimmed and lowercased")
             t.equal(DisplayTarget.resolve("cursor"), .cursor, "lowercase value")
             t.equal(DisplayTarget.resolve("  MAIN "), .main, "trimmed and lowercased")
             t.equal(DisplayTarget.resolve("ALL"), .all, "uppercase value")
@@ -122,6 +124,43 @@ extension TestSpec {
                 !RevisitWaiter.shouldReplay(snapshot: snapshot(console: false, idle: 0), wasTriggeredByWakeOrUnlock: true, idleThresholdSeconds: 180),
                 "an off-console session never replays"
             )
+            t.expect(
+                !RevisitWaiter.shouldReplay(snapshot: snapshot(idle: 0.5), wasTriggeredByWakeOrUnlock: false, idleThresholdSeconds: 180, presentationActive: true),
+                "active full-screen presentation holds replay even while presenter moves mouse"
+            )
+            t.expect(
+                !RevisitWaiter.shouldReplay(snapshot: snapshot(idle: 0.5), wasTriggeredByWakeOrUnlock: true, idleThresholdSeconds: 180, presentationActive: true),
+                "active full-screen presentation holds replay even on wake notification"
+            )
+            t.expect(
+                RevisitWaiter.shouldReplay(snapshot: snapshot(idle: 0.5), wasTriggeredByWakeOrUnlock: false, idleThresholdSeconds: 180, presentationActive: false),
+                "replays cleanly once full-screen presentation exits"
+            )
+
+            // End-to-end watcher stays silent while presenting, then replays once presentation ends.
+            let pDir = makeTempDir("revisit-presentation-wait")
+            defer { removeTempDir(pDir) }
+            let pQueue = PendingQueue(directory: pDir)
+            try? pQueue.record(
+                .init(agent: "claude", colorHex: "#D97757", colors: ["#D97757"], durationMs: 2200, display: .all),
+                maxWaitSeconds: 5
+            )
+            var polls = 0
+            var replayedAgent: String?
+            let code = RevisitWaiter.watchAndReplay(
+                stateDir: pDir,
+                maxWaitSeconds: 5,
+                idleThresholdSeconds: 180,
+                presence: MockPresence(snapshotValue: snapshot(idle: 0.2)),
+                onReplay: { item in replayedAgent = item.agent },
+                isPresentationActive: {
+                    polls += 1
+                    return polls < 2
+                }
+            )
+            t.equal(code, 0, "watcher exits 0 after presentation clears")
+            t.expect(polls >= 2, "watcher waited past the active presentation poll")
+            t.equal(replayedAgent, "claude", "queued glow replayed once presentation exited")
         },
 
         TestCase("revisitWatcherLock") { t in
@@ -435,8 +474,9 @@ extension TestSpec {
                 stateDir: dir,
                 maxWaitSeconds: 60,
                 idleThresholdSeconds: 180,
-                presence: present
-            ) { replayed = $0 }
+                presence: present,
+                onReplay: { replayed = $0 }
+            )
 
             t.equal(code, 0, "replay exits 0")
             t.equal(replayed?.agent, "approval", "the queued glow is replayed")
@@ -456,8 +496,9 @@ extension TestSpec {
                 stateDir: dir,
                 maxWaitSeconds: 60,
                 idleThresholdSeconds: 180,
-                presence: present
-            ) { _ in secondReplay = true }
+                presence: present,
+                onReplay: { _ in secondReplay = true }
+            )
             t.equal(busyCode, 0, "a second waiter exits cleanly")
             t.expect(!secondReplay, "only one waiter ever replays")
             t.equal(queue.all(maxWaitSeconds: 60).count, 1, "the backlog waits for the live waiter")
@@ -586,6 +627,248 @@ extension TestSpec {
             t.equal(runner.execute(transient), 0, "a transient glow exits 0")
             t.equal(deferred?.agent, "approval", "a non-hold glow still defers while away")
             t.equal(drawn.count, 1, "nothing extra was drawn")
+        },
+
+        // MARK: - v1.5: presentation etiquette
+
+        TestCase("runnerDefersDuringFullScreenPresentation") { t in
+            let dir = makeTempDir("runner-presentation")
+            defer { removeTempDir(dir) }
+
+            // Present at the machine: only the presentation probe is true.
+            let present = MockPresence(snapshotValue: PresenceSnapshot(
+                isScreenLocked: false,
+                isDisplayAsleep: false,
+                isOnConsole: true,
+                idleSeconds: 5
+            ))
+            var deferred: [PendingAura] = []
+            var drawn: [String] = []
+            // An empty environment keeps the calm-mode delegation filter (which reads
+            // the live gateway env) out of this etiquette test.
+            let runner = Runner(
+                config: .defaultConfig,
+                presenceProvider: present,
+                stateDir: dir,
+                environment: [:],
+                onDefer: { deferred.append($0) },
+                onDraw: { drawn.append($0.agent) },
+                presentationProvider: { true }
+            )
+
+            guard let claude = Preset.builtin("claude"),
+                  let approval = Preset.builtin("approval"),
+                  let error = Preset.builtin("error") else {
+                t.expect(false, "built-in presets missing")
+                return
+            }
+
+            // Routine completion + revisit: queued for after the deck closes.
+            let routine = PulseRequest(preset: claude, detach: false, display: .main, revisit: true, revisitIdleSeconds: 180)
+            t.equal(runner.execute(routine), 0, "a suppressed glow exits 0 silently")
+            t.equal(deferred.map { $0.agent }, ["claude"], "the routine glow is queued for later")
+            t.equal(drawn, [], "nothing is drawn over the presentation")
+
+            // Routine completion without revisit: vanish quietly, nothing queued.
+            let quiet = PulseRequest(preset: claude, detach: false, display: .main, revisit: false, revisitIdleSeconds: 180)
+            t.equal(runner.execute(quiet), 0, "a skipped glow exits 0")
+            t.equal(deferred.count, 1, "no second queue entry without revisit")
+            t.equal(drawn, [], "still nothing drawn")
+
+            // Approvals and errors break through a presentation.
+            let approvalRequest = PulseRequest(preset: approval, detach: false, display: .main, revisit: true, revisitIdleSeconds: 180)
+            t.equal(runner.execute(approvalRequest), 0, "an approval exits 0")
+            let errorRequest = PulseRequest(preset: error, detach: false, display: .main, revisit: true, revisitIdleSeconds: 180)
+            t.equal(runner.execute(errorRequest), 0, "an error exits 0")
+            t.equal(drawn, ["approval", "error"], "approval and error ignore cinema etiquette")
+            t.equal(deferred.count, 1, "only the routine glow was deferred")
+        },
+
+        TestCase("runnerPresentationEnvOverride") { t in
+            // AGENT_LUME_PRESENTATION is honoured through the live probe seam too.
+            t.expect(
+                OverlayEtiquette.isPresentationActive(environment: ["AGENT_LUME_PRESENTATION": "1"]) { false },
+                "env forces presentation on"
+            )
+            t.expect(
+                !OverlayEtiquette.isPresentationActive(environment: ["AGENT_LUME_PRESENTATION": "0"]) { true },
+                "env forces presentation off"
+            )
+            t.expect(
+                OverlayEtiquette.isPresentationActive(environment: [:]) { true },
+                "the injected probe answers when the env is silent"
+            )
+            t.expect(
+                !OverlayEtiquette.isPresentationActive(environment: ["AGENT_LUME_PRESENTATION": "maybe"]) { false },
+                "an unrecognised value falls through to the probe"
+            )
+            t.equal(OverlayEtiquette.presentationBundleIDs.count, 6, "six cinema/presentation apps")
+            t.expect(
+                OverlayEtiquette.presentationBundleIDs.contains("com.apple.iWork.Keynote"),
+                "Keynote is a presentation app"
+            )
+        },
+
+        // MARK: - v1.5: window-locked halo
+
+        TestCase("windowLocatorCoordinateConversion") { t in
+            // CG is top-left, AppKit is bottom-left on the primary display.
+            let cg = CGRect(x: 100, y: 50, width: 800, height: 600)
+            let appKit = WindowLocator.cgRectToAppKit(cg, primaryScreenHeight: 1080)
+            t.equal(appKit, CGRect(x: 100, y: 430, width: 800, height: 600), "top-left converts to bottom-left")
+            t.equal(appKit.width, cg.width, "width survives")
+            t.equal(appKit.height, cg.height, "height survives")
+            t.equal(
+                WindowLocator.appKitRectToCG(appKit, primaryScreenHeight: 1080),
+                cg,
+                "the inverse round-trips exactly"
+            )
+            // A window fully above the menu bar sits at the very top.
+            t.equal(
+                WindowLocator.cgRectToAppKit(CGRect(x: 0, y: 0, width: 100, height: 100), primaryScreenHeight: 900).origin.y,
+                800,
+                "y origin at the top maps to the top of the AppKit frame"
+            )
+        },
+
+        TestCase("windowLocatorAncestry") { t in
+            // 500 is a hook, 400 its shell, 300 the agent, 1 launchd.
+            let chain: [pid_t: pid_t] = [500: 400, 400: 300, 300: 1]
+            let parents: (pid_t) -> pid_t? = { chain[$0] }
+            t.equal(
+                WindowLocator.ancestorPIDs(startingAt: 500, parentOf: parents),
+                [500, 400, 300],
+                "the walk stops at launchd"
+            )
+            t.equal(
+                WindowLocator.ancestorPIDs(startingAt: 500, maxDepth: 2, parentOf: parents),
+                [500, 400],
+                "maxDepth caps the walk"
+            )
+            t.equal(WindowLocator.ancestorPIDs(startingAt: 500, maxDepth: 0, parentOf: parents), [], "zero depth is empty")
+            t.equal(WindowLocator.ancestorPIDs(startingAt: 1, parentOf: parents), [], "launchd has no ancestors")
+
+            // A corrupt chain must terminate instead of looping forever.
+            let cycle: (pid_t) -> pid_t? = { $0 == 7 ? 8 : ($0 == 8 ? 7 : nil) }
+            t.equal(WindowLocator.ancestorPIDs(startingAt: 7, parentOf: cycle), [7, 8], "a pid cycle terminates")
+            t.equal(WindowLocator.ancestorPIDs(startingAt: 9, parentOf: { _ in nil }), [9], "a root with no parent returns itself")
+        },
+
+        TestCase("windowLocatorResolvesTargetFrame") { t in
+            let windows = [
+                // The agent's own big window.
+                WindowCandidate(pid: 100, layer: 0, boundsCG: CGRect(x: 0, y: 0, width: 1200, height: 800)),
+                // A smaller sibling window owned by the same agent (must lose).
+                WindowCandidate(pid: 100, layer: 0, boundsCG: CGRect(x: 10, y: 10, width: 300, height: 200)),
+                // An explicitly targeted PID ahead of the ancestry walk.
+                WindowCandidate(pid: 300, layer: 0, boundsCG: CGRect(x: 1400, y: 40, width: 400, height: 300)),
+            ]
+
+            let envPick = WindowLocator.resolveTargetWindowFrame(
+                environment: ["AGENT_LUME_WINDOW_PID": "300"],
+                windows: windows,
+                primaryScreenHeight: 1080,
+                ancestors: [100]
+            )
+            t.equal(envPick, CGRect(x: 1400, y: 740, width: 400, height: 300), "AGENT_LUME_WINDOW_PID wins over ancestry")
+
+            let ancestorPick = WindowLocator.resolveTargetWindowFrame(
+                environment: [:],
+                windows: windows,
+                primaryScreenHeight: 1080,
+                ancestors: [100]
+            )
+            t.equal(ancestorPick, CGRect(x: 0, y: 280, width: 1200, height: 800), "the largest ancestor window wins")
+
+            for bogus in ["abc", "0", "-5", ""] {
+                let fallback = WindowLocator.resolveTargetWindowFrame(
+                    environment: ["AGENT_LUME_WINDOW_PID": bogus],
+                    windows: windows,
+                    primaryScreenHeight: 1080,
+                    ancestors: [100]
+                )
+                t.equal(fallback, CGRect(x: 0, y: 280, width: 1200, height: 800), "invalid pid '\(bogus)' falls back to ancestry")
+            }
+
+            // Unqualifying windows (tiny, transparent, non-zero layer) are ignored.
+            let junk = [
+                WindowCandidate(pid: 100, layer: 0, boundsCG: CGRect(x: 0, y: 0, width: 60, height: 60)),
+                WindowCandidate(pid: 100, layer: 0, boundsCG: CGRect(x: 0, y: 0, width: 400, height: 400), alpha: 0.01),
+                WindowCandidate(pid: 100, layer: 3, boundsCG: CGRect(x: 0, y: 0, width: 900, height: 900)),
+            ]
+            t.isNil(
+                WindowLocator.resolveTargetWindowFrame(
+                    environment: [:],
+                    windows: junk,
+                    primaryScreenHeight: 1080,
+                    ancestors: [100]
+                ),
+                "no qualifying window means no frame"
+            )
+            t.isNil(
+                WindowLocator.resolveTargetWindowFrame(
+                    environment: [:],
+                    windows: windows,
+                    primaryScreenHeight: nil,
+                    ancestors: []
+                ),
+                "a headless machine (no primary height) resolves nothing"
+            )
+            t.isNil(
+                WindowLocator.resolveTargetWindowFrame(
+                    environment: [:],
+                    windows: [],
+                    primaryScreenHeight: 1080,
+                    ancestors: [100]
+                ),
+                "an empty window list resolves nothing"
+            )
+
+            // A `.window` request with no window degrades to the pointer display.
+            t.equal(
+                ScreenEdgeGlowActuator.fallbackDisplay(for: .window, windowFrame: nil),
+                .cursor,
+                "window degrades to cursor"
+            )
+            t.equal(
+                ScreenEdgeGlowActuator.fallbackDisplay(for: .window, windowFrame: .zero),
+                .window,
+                "a resolved window keeps the window target"
+            )
+        },
+
+        // MARK: - v1.5: haptics
+
+        TestCase("trackpadHapticCues") { t in
+            t.equal(TrackpadHaptics.cue(for: "approval"), .approval, "approval taps")
+            t.equal(TrackpadHaptics.cue(for: "error"), .error, "error taps")
+            t.equal(TrackpadHaptics.cue(for: "greenlight"), .greenlight, "greenlight taps")
+            t.equal(TrackpadHaptics.cue(for: "claude"), .none, "routine completions stay silent")
+            t.equal(TrackpadHaptics.cue(for: "ATTENTION"), .approval, "aliases resolve before the cue")
+            t.equal(TrackpadHaptics.cue(for: ""), .none, "empty preset is silent")
+
+            t.expect(TrackpadHaptics.isEnabled(configEnabled: true, environment: [:]), "config enables")
+            t.expect(!TrackpadHaptics.isEnabled(configEnabled: false, environment: [:]), "config disables")
+            for value in ["0", "false", "off", "OFF", " no "] {
+                t.expect(
+                    !TrackpadHaptics.isEnabled(configEnabled: true, environment: ["AGENT_LUME_HAPTICS": value]),
+                    "\(value) forces off"
+                )
+            }
+            for value in ["1", "true", "on", "ON"] {
+                t.expect(
+                    TrackpadHaptics.isEnabled(configEnabled: false, environment: ["AGENT_LUME_HAPTICS": value]),
+                    "\(value) forces on"
+                )
+            }
+            t.expect(
+                TrackpadHaptics.isEnabled(configEnabled: true, environment: ["AGENT_LUME_HAPTICS": "sometimes"]),
+                "an unrecognised value keeps the config"
+            )
+            // A disabled cue must not touch the trackpad: perform() is a no-op when off.
+            TrackpadHaptics.perform(.approval, enabled: false)
+            TrackpadHaptics.perform(.none, enabled: true)
+            t.expect(true, "perform never throws, even when disabled")
         },
     ]
 }

@@ -3,6 +3,28 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [1.5.0]
+
+### Added
+
+- **Three native light shapes (`--shape bezel|notch|pointer`) (`DisplayGeometry.swift`, `MetalAura.swift`, `EdgeAura.swift`, `Config.swift`).**
+  - **`bezel` (default):** Full-perimeter liquid caustic wash around the display glass, curving cleanly around the MacBook camera housing.
+  - **`notch`:** Tight local `.statusBar` Metal surface (`305×92 pt` on 14" MacBook Pro — 53× less GPU fill) hugging only the physical camera cutout with concave bezel ears, absolute-pt liquid optics, menu-bar shoulder protection, chin-weighted pooling, and graceful bezel fallback on non-notched displays (clamshell / external monitors).
+  - **`pointer`:** Quiet opt-in light that moves with your hand — one singular C∞ quadratic Bézier light-ribbon with continuous head-to-tail palette flow, shared liquid caustic DNA, subtle 3D depth passing behind the cursor, and zero `setFrameOrigin` shear at 120 Hz. Away-wake `revisit` replays automatically upgrade `pointer` glows to `bezel`.
+- **Semantic motion choreographies & Light/Dark optics (`MetalAura.swift`, `DisplayGeometry.swift`, `EdgeAura.swift`).**
+  - Distinct motion grammar across cues: sleek perimeter wash (bezel) / twin-tendril ear pour (notch) / brushstroke swoop (pointer) on completions; polite double-heartbeat `lub-dub` & breathing geometry on `approval` / `--hold`; lower-weighted crimson recoil on `error`; and Touch ID top-right / head-to-tail emerald `greenlight` sweep on `SIGUSR1`.
+  - Live macOS Appearance awareness (`AGENT_LUME_APPEARANCE=light|dark` override) dials back additive white blowout and deepens chromatic contrast over light windows.
+- **Window-locked halo (`--display window`) & cinema/presentation etiquette (`WindowLocator.swift`, `DisplayGeometry.swift`, `Runner.swift`, `Presence.swift`).**
+  - `--display window` walks the caller's process ancestry via `sysctl` + `CGWindowListCopyWindowInfo` and frames the active agent window with a 12 pt rounded floating halo (falling back to `.cursor` if off-screen).
+  - Automatically defers routine completions during full-screen Keynote, PowerPoint, QuickTime, VLC, IINA, and TV presentations (and waits until the presentation exits before `revisit` replays); `approval`, `error`, and `--hold` still break through.
+- **Universal harness setup & `agent-lume run` (`Setup/`, `hooks/`, `Runner.swift`, `Commands.swift`).**
+  - Added auto-detection, safe merge, and clean `--remove` for **Cursor / Grok Build** (`cursor`, `grok`, `grok-build` → `~/.cursor/hooks.json`), **Gemini CLI** (`gemini`, `gemini-cli` → `~/.gemini/settings.json`, Antigravity Google palette), and **OpenCode** (`opencode`, `open-code` → `~/.config/opencode/plugins/agent-lume.js`).
+  - Added `agent-lume run [--min-duration <sec>] [--awake] [--agent <preset>] [--display <target>] [--shape <shape>] -- <command...>` to wrap builds, tests, or deploys while preserving exact exit codes and stdio.
+- **Force Touch trackpad haptics (`Haptics.swift`, `Config.swift`).**
+  - Subtle native `NSHapticFeedbackManager` ticks: double `.generic` tap on `approval`, `.levelChange` on `error`, `.alignment` on `SIGUSR1` greenlight, silent on routine completions (`"haptics": true|false` in config, `AGENT_LUME_HAPTICS=0|1` override).
+- **One-command diagnostics (`StatusReport.swift`, `Commands.swift`).**
+  - Added strictly read-only `agent-lume status` / `agent-lume doctor` reporting binary path, dual-install warnings, mode, shape, haptics, login LaunchAgent, live display craft, per-harness hook health (`✓`/`!`/`—`), revisit queue, and awake leases/power.
+
 ## [1.4.0]
 
 ### Added

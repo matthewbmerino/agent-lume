@@ -24,6 +24,8 @@ public struct NotifyOptions: Equatable {
     /// nil keeps the configured behaviour; true forces revisit, false never defers.
     public var revisit: Bool?
     public var revisitIdleSeconds: Int?
+    /// nil keeps the configured shape (`bezel` by default).
+    public var shape: AuraShape?
     public init() {}
 }
 
@@ -32,6 +34,8 @@ public struct ShowcaseOptions: Equatable {
     public var agent: String?
     public var colors: String?
     public var display: DisplayTarget?
+    /// nil keeps the configured shape.
+    public var shape: AuraShape?
     public init() {}
 }
 
@@ -86,6 +90,23 @@ public struct AwakeOptions: Equatable {
     }
 }
 
+/// `agent-lume run` — wrap a long command and glow when it finishes.
+public struct RunOptions: Equatable {
+    /// Glows only when the command took at least this many seconds.
+    public var minDurationSeconds: Double = 0
+    /// Hold a keep-awake assertion for the command's lifetime.
+    public var keepAwake: Bool = false
+    /// Preset for a successful exit (an error preset is used on failure).
+    public var agent: String = "custom"
+    /// nil keeps the configured display.
+    public var display: DisplayTarget?
+    /// nil keeps the configured shape.
+    public var shape: AuraShape?
+    /// The command, verbatim from after `--`.
+    public var command: [String] = []
+    public init() {}
+}
+
 public enum CLICommand: Equatable {
     case help
     case version
@@ -97,6 +118,8 @@ public enum CLICommand: Equatable {
     case hook(HookCLIKind, dryRun: Bool)
     case revisit(RevisitAction)
     case awake(AwakeOptions)
+    case run(RunOptions)
+    case status
     case configShow(path: String?)
     case configInit(path: String?, overwrite: Bool)
 }
@@ -125,15 +148,17 @@ public enum CLIParser {
 
     USAGE
       agent-lume notify --agent <antigravity|hermes|claude|codex|grok|gemini|approval|error|custom> [options]
-      agent-lume showcase [--agent <name>] [--colors <csv>] [--display <all|cursor|main>]
-      agent-lume setup [claude|antigravity|codex|hermes ...] [options]
-      agent-lume boot [claude|antigravity|codex|hermes ...] [--dry-run] [--verbose]
+      agent-lume showcase [--agent <name>] [--colors <csv>] [--display <all|cursor|main|window>] [--shape <bezel|notch|pointer>]
+      agent-lume setup [claude|antigravity|codex|hermes|cursor|gemini|opencode ...] [options]
+      agent-lume boot [claude|antigravity|codex|hermes|cursor|gemini|opencode ...] [--dry-run] [--verbose]
       agent-lume mode [calm|lively]
       agent-lume hook-agy [--dry-run]
       agent-lume hook-hermes [--dry-run]
       agent-lume revisit <status|replay|clear|watch> [options]
       agent-lume awake <start|stop|status|clear|hold> [options]
       agent-lume awake [--ttl <sec>] [--min-battery <pct>] -- <command...>
+      agent-lume run [--min-duration <sec>] [--awake] [--agent <preset>] [--display <target>] [--shape <bezel|notch|pointer>] -- <command...>
+      agent-lume status | doctor
       agent-lume config <init|show> [--path <file>] [--force]
       agent-lume help | version
 
@@ -152,7 +177,10 @@ public enum CLIParser {
       --agent <name>       Preset to fire (see PRESETS; aliases accepted)
       --colors <csv>       Override the palette, e.g. '#4285F4,#34A853,#FBBC05'
       --duration <ms>      Aura length in milliseconds (300-15000, default 2200)
-      --display <all|cursor|main>  Display to glow on (default: all)
+      --display <all|cursor|main|window>  Display to glow on (default: all)
+      --shape <bezel|notch|pointer>        Halo surface: full-perimeter bezel (default), the
+                                   tight camera housing, or a pointer halo centered on the
+                                   cursor (falls back to bezel when it cannot resolve)
       --mode <calm|lively>         Override mode (calm = top-level only, lively = all agents)
       --source <agent>             Caller agent identity (used by hooks for calm filtering)
       --no-revisit         Glow right away, even while you are away
@@ -182,7 +210,8 @@ public enum CLIParser {
       pass their own id, since a second start on the same id refreshes the first.
 
     SETUP OPTIONS
-      <agent>              claude, antigravity, codex, hermes (aliases accepted)
+      <agent>              claude, antigravity, codex, hermes, cursor, gemini, opencode
+                           (aliases accepted)
       --yes, -y            Apply without asking
       --dry-run            Show what would change, write nothing
       --remove             Remove agent-lume hooks again
@@ -210,12 +239,31 @@ public enum CLIParser {
       agent-lume mode calm           Only the top-level agent glows (+ approvals)
       agent-lume mode lively         Every agent and subagent glows as it finishes
 
+    RUN
+      agent-lume run [--min-duration <sec>] [--awake] [--agent <preset>] [--display <target>] [--shape <bezel|notch|pointer>] -- <command...>
+                                                         Run a command and glow when it finishes.
+                                                         Exits with the command's own status code.
+      --min-duration <sec> Only glow when the command took at least this long (default: 0)
+      --awake              Keep the Mac awake for the command's lifetime
+      --agent <preset>     Preset for success (default: custom); failures always glow error
+      --display <target>   Display to glow on (default: configured)
+      --shape <bezel|notch|pointer>  Halo surface (default: configured)
+
+    STATUS
+      agent-lume status            One-screen, read-only self-diagnostic
+      agent-lume doctor            Alias for status
+
     EXAMPLES
       agent-lume showcase
       agent-lume notify --agent claude --detach
-      agent-lume notify --agent claude --display cursor
+      agent-lume notify --agent claude --display window
+      agent-lume notify --agent claude --shape notch
+      agent-lume notify --agent claude --shape pointer
+      agent-lume notify --agent claude --shape pointer --hold
       agent-lume notify --agent custom --colors '#FF9F0A,#FFD60A' --duration 2600
       agent-lume awake -- ./run-tests.sh
+      agent-lume run --agent claude --min-duration 20 -- ./scripts/build.sh
+      agent-lume status
       echo '{"terminationReason":"ERROR"}' | agent-lume hook-agy
     """
 
@@ -253,6 +301,11 @@ public enum CLIParser {
             return .revisit(try parseRevisit(args))
         case "awake":
             return .awake(try parseAwake(args))
+        case "run":
+            return .run(try parseRun(args))
+        case "status", "doctor":
+            if let extra = args.first { throw CLIError.unknownFlag(extra) }
+            return .status
         case "config":
             return try parseConfig(args)
         default:
@@ -278,6 +331,8 @@ public enum CLIParser {
                 options.durationMs = ms
             case "--display":
                 options.display = try displayTarget(args, &index, flag: flag)
+            case "--shape", "--surface":
+                options.shape = try auraShape(args, &index, flag: flag)
             case "--mode":
                 options.mode = try notificationMode(args, &index, flag: flag)
             case "--source":
@@ -326,6 +381,8 @@ public enum CLIParser {
                 options.colors = try value(args, &index, flag: flag)
             case "--display":
                 options.display = try displayTarget(args, &index, flag: flag)
+            case "--shape", "--surface":
+                options.shape = try auraShape(args, &index, flag: flag)
             default:
                 if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
                 throw CLIError.unknownCommand(flag)
@@ -525,6 +582,45 @@ public enum CLIParser {
         }
     }
 
+    /// `run [flags] -- <command...>`. Everything after the separator is executed
+    /// verbatim, so a wrapped command may carry its own flags.
+    private static func parseRun(_ args: [String]) throws -> RunOptions {
+        var options = RunOptions()
+        var flagArgs = args
+        var command: [String] = []
+        if let separator = args.firstIndex(of: "--") {
+            flagArgs = Array(args[..<separator])
+            command = Array(args[(separator + 1)...])
+        }
+        var index = 0
+        while index < flagArgs.count {
+            let flag = flagArgs[index]
+            switch flag {
+            case "--min-duration", "--min-duration-seconds":
+                let raw = try value(flagArgs, &index, flag: flag)
+                guard let seconds = Double(raw), seconds.isFinite, seconds >= 0 else {
+                    throw CLIError.invalidValue(flag: flag, value: raw)
+                }
+                options.minDurationSeconds = seconds
+            case "--awake":
+                options.keepAwake = true
+                index += 1
+            case "--agent", "-a":
+                options.agent = try value(flagArgs, &index, flag: flag).lowercased()
+            case "--display":
+                options.display = try displayTarget(flagArgs, &index, flag: flag)
+            case "--shape", "--surface":
+                options.shape = try auraShape(flagArgs, &index, flag: flag)
+            default:
+                if flag.hasPrefix("-") { throw CLIError.unknownFlag(flag) }
+                throw CLIError.unknownCommand("run \\(flag)")
+            }
+        }
+        guard !command.isEmpty else { throw CLIError.missingValue("run -- <command>") }
+        options.command = command
+        return options
+    }
+
     private static func parseConfig(_ args: [String]) throws -> CLICommand {
         guard let sub = args.first else {
             throw CLIError.missingValue("config <init|show>")
@@ -557,6 +653,15 @@ public enum CLIParser {
             throw CLIError.invalidValue(flag: flag, value: raw)
         }
         return target
+    }
+
+    private static func auraShape(_ args: [String], _ index: inout Int, flag: String) throws -> AuraShape {
+        let raw = try value(args, &index, flag: flag)
+        guard let shape = AuraShape.resolve(raw) else {
+            // Report the spelling the user actually typed (`--shape` or `--surface`).
+            throw CLIError.invalidValue(flag: flag, value: raw)
+        }
+        return shape
     }
 
     private static func value(_ args: [String], _ index: inout Int, flag: String) throws -> String {
@@ -732,6 +837,9 @@ public struct Runner {
     public var onYield: (() -> Void)?
     /// Test seam: replaces the on-screen aura so the draw path stays hermetic.
     public var onDraw: ((PulseRequest) -> Void)?
+    /// Test seam: replaces the live full-screen presentation probe, so cinema
+    /// etiquette can be asserted without opening Keynote.
+    public var presentationProvider: (() -> Bool)?
 
     public init(
         config: PulseConfig = .defaultConfig,
@@ -741,7 +849,8 @@ public struct Runner {
         onDefer: ((PendingAura) -> Void)? = nil,
         onSuppress: ((String) -> Void)? = nil,
         onYield: (() -> Void)? = nil,
-        onDraw: ((PulseRequest) -> Void)? = nil
+        onDraw: ((PulseRequest) -> Void)? = nil,
+        presentationProvider: (() -> Bool)? = nil
     ) {
         self.config = config
         self.presenceProvider = presenceProvider
@@ -751,6 +860,7 @@ public struct Runner {
         self.onSuppress = onSuppress
         self.onYield = onYield
         self.onDraw = onDraw
+        self.presentationProvider = presentationProvider
     }
 
     /// Draws the aura for the request, or stashes it when nobody is at the machine.
@@ -781,6 +891,19 @@ public struct Runner {
             return deferGlow(request)
         }
 
+        // Cinema etiquette: a Keynote deck, a full-screen video or a TV show owns
+        // the display. Routine completions wait it out (or vanish); approvals and
+        // errors always break through, because a stalled prompt is worse than a
+        // glow over a slide.
+        if !request.hold,
+           Preset.canonicalName(request.agent) != "approval",
+           Preset.canonicalName(request.agent) != "error",
+           presentationIsActive() {
+            if request.revisit { return deferGlow(request) }
+            PulseLog.debug("runner: deferred/skipped during full-screen presentation")
+            return 0
+        }
+
         // Cross-process handoff: only the highest-priority live aura may own the
         // screen, so overlapping detached hooks never stack full-screen windows.
         return coordinatedDraw(request)
@@ -798,7 +921,8 @@ public struct Runner {
             createdAt: now,
             // Anchor the wait window to the machine's own uptime clock too, so a
             // glow queued before an overnight sleep is not expired by morning.
-            uptimeAtCreatedAt: ProcessInfo.processInfo.systemUptime
+            uptimeAtCreatedAt: ProcessInfo.processInfo.systemUptime,
+            shape: request.shape
         )
         let maxWait = config.resolvedRevisitMaxWaitSeconds
         do {
@@ -833,6 +957,13 @@ public struct Runner {
         return 0
     }
 
+    /// Full-screen presentation / cinema probe. The injected seam and
+    /// `AGENT_LUME_PRESENTATION` both short-circuit the live window-server query.
+    private func presentationIsActive() -> Bool {
+        if let presentationProvider { return presentationProvider() }
+        return OverlayEtiquette.livePresentationActive(environment: environment)
+    }
+
     /// Replays a queued glow under the cross-process lease, so the inline detached
     /// waiter can never paint on top of a live `--hold`.
     private func replayUnderLease(_ item: PendingAura) {
@@ -847,7 +978,11 @@ public struct Runner {
                 colorHex: item.colorHex,
                 colors: item.colors,
                 durationMs: item.durationMs,
-                display: item.display
+                display: item.display,
+                agent: item.agent,
+                motionStyle: AuraMotionStyle.resolve(preset: item.agent),
+                hapticsEnabled: config.resolvedHapticsEnabled,
+                shape: PendingAura.replayShape(for: item.shape ?? config.resolvedShape)
             )
         )
     }
@@ -886,7 +1021,11 @@ public struct Runner {
                 colors: request.colors,
                 durationMs: request.durationMs,
                 display: request.display,
-                hold: request.hold
+                hold: request.hold,
+                agent: request.agent,
+                motionStyle: AuraMotionStyle.resolve(preset: request.agent, hold: request.hold),
+                hapticsEnabled: config.resolvedHapticsEnabled,
+                shape: request.shape
             )
         )
         if !drew { PulseLog.debug("aura: skipped") }
@@ -904,10 +1043,135 @@ public struct Runner {
             "display=\(request.display.rawValue)",
             "revisit=\(request.revisit)",
             "revisitIdleSeconds=\(request.revisitIdleSeconds)",
+            "shape=\(request.shape.rawValue)",
         ]
         if let source = request.sourceAgent {
             parts.append("source=\(source)")
         }
         return parts.joined(separator: " ")
+    }
+}
+
+// MARK: - Long command runner
+
+/// What a finished `agent-lume run` should announce.
+public struct LongCommandOutcome: Equatable {
+    public var exitCode: Int32
+    public var elapsedSeconds: Double
+    /// Preset that should glow, or nil when nothing should be announced.
+    public var notifyPreset: String?
+
+    public init(exitCode: Int32, elapsedSeconds: Double, notifyPreset: String? = nil) {
+        self.exitCode = exitCode
+        self.elapsedSeconds = elapsedSeconds
+        self.notifyPreset = notifyPreset
+    }
+}
+
+public enum LongCommand {
+    /// Status for a command that could not be launched at all.
+    public static let commandNotFoundExitCode: Int32 = 127
+
+    /// Pure decision table. A success glows the requested preset; a failure always
+    /// glows `error`. Commands shorter than the floor stay silent.
+    public static func notifyPreset(
+        exitCode: Int32,
+        elapsedSeconds: Double,
+        minDurationSeconds: Double,
+        successPreset: String
+    ) -> String? {
+        guard elapsedSeconds >= max(minDurationSeconds, 0) else { return nil }
+        return exitCode == 0 ? Preset.canonicalName(successPreset) : "error"
+    }
+
+    /// `128 + signal` when the child died on a signal, its own status otherwise.
+    public static func exitCode(for terminationStatus: Int32, reason: Process.TerminationReason) -> Int32 {
+        reason == .uncaughtSignal ? 128 + max(terminationStatus, 0) : terminationStatus
+    }
+
+    /// The detached notifier arguments for a preset.
+    public static func notifyArguments(
+        preset: String,
+        display: DisplayTarget?,
+        shape: AuraShape? = nil
+    ) -> [String] {
+        var arguments = ["notify", "--agent", preset, "--detach"]
+        if let display {
+            arguments.append(contentsOf: ["--display", display.rawValue])
+        }
+        if let shape {
+            arguments.append(contentsOf: ["--shape", shape.rawValue])
+        }
+        return arguments
+    }
+}
+
+/// Runs a wrapped command with inherited stdio, optionally holding a keep-awake
+/// assertion for its lifetime, then asks for the finishing glow exactly once.
+public struct LongCommandRunner {
+    /// Spawns the detached `notify` child. Injectable so tests stay hermetic.
+    public let notify: ([String]) -> Bool
+    /// Creates the keep-awake assertion (`--awake` only).
+    public let makeAssertion: () -> PowerAssertion
+
+    public init(
+        notify: @escaping ([String]) -> Bool = { Detacher.spawn(arguments: $0) },
+        makeAssertion: @escaping () -> PowerAssertion = { LiveIOPMAssertion() }
+    ) {
+        self.notify = notify
+        self.makeAssertion = makeAssertion
+    }
+
+    /// Runs `options.command` to completion. Never kills the child: the assertion is
+    /// released in `defer` no matter how this returns.
+    public func run(_ options: RunOptions) -> LongCommandOutcome {
+        guard let executable = options.command.first, !executable.isEmpty else {
+            PulseLog.warn("run: no command given")
+            return LongCommandOutcome(exitCode: 2, elapsedSeconds: 0)
+        }
+
+        let process = Process()
+        if executable.contains("/") {
+            process.executableURL = URL(fileURLWithPath: executable)
+            process.arguments = Array(options.command.dropFirst())
+        } else {
+            // A bare name goes through PATH the way a shell would.
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+            process.arguments = options.command
+        }
+        process.standardInput = FileHandle.standardInput
+        process.standardOutput = FileHandle.standardOutput
+        process.standardError = FileHandle.standardError
+
+        var assertion: PowerAssertion?
+        if options.keepAwake {
+            let candidate = makeAssertion()
+            if candidate.acquire(reason: "agent-lume run: \(executable)") {
+                assertion = candidate
+            }
+        }
+        defer { assertion?.release() }
+
+        let started = ProcessInfo.processInfo.systemUptime
+        do {
+            try process.run()
+        } catch {
+            PulseLog.warn("run: could not launch \(executable) (\(error.localizedDescription))")
+            return LongCommandOutcome(exitCode: LongCommand.commandNotFoundExitCode, elapsedSeconds: 0)
+        }
+        process.waitUntilExit()
+        let elapsed = max(ProcessInfo.processInfo.systemUptime - started, 0)
+        let code = LongCommand.exitCode(for: process.terminationStatus, reason: process.terminationReason)
+
+        let preset = LongCommand.notifyPreset(
+            exitCode: code,
+            elapsedSeconds: elapsed,
+            minDurationSeconds: options.minDurationSeconds,
+            successPreset: options.agent
+        )
+        if let preset {
+            _ = notify(LongCommand.notifyArguments(preset: preset, display: options.display, shape: options.shape))
+        }
+        return LongCommandOutcome(exitCode: code, elapsedSeconds: elapsed, notifyPreset: preset)
     }
 }

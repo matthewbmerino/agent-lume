@@ -22,13 +22,20 @@ extension TestSpec {
             makeDirectory(".claude", in: home)
             makeDirectory(".gemini/config", in: home)
             makeDirectory(".codex", in: home)
+            makeDirectory(".cursor", in: home)
+            makeDirectory(".config/opencode", in: home)
+            writeHome(".gemini/settings.json", "{\"theme\": \"GitHub\"}\n", in: home)
             writeHome(".hermes/config.yaml", "model: hermes\n", in: home)
             writeHome(".hermes/profiles/alpha/config.yaml", "model: alpha\n", in: home)
             writeHome(".hermes/profiles/beta/config.yaml", "model: beta\n", in: home)
             makeDirectory(".hermes/profiles/scratch", in: home)
             writeHome(".hermes/profiles/.hidden/config.yaml", "model: hidden\n", in: home)
 
-            t.equal(manager.detectedAgents(), [.claude, .antigravity, .codex, .hermes], "all four agents detected")
+            t.equal(
+                manager.detectedAgents(),
+                [.claude, .antigravity, .codex, .hermes, .cursor, .gemini, .opencode],
+                "all seven agents detected in declaration order"
+            )
             t.equal(manager.hermesHomes().map { $0.label }, ["default", "alpha", "beta"], "profiles with config.yaml only")
 
             t.equal(SetupAgent.resolve("agy"), .antigravity, "agy alias")
@@ -38,9 +45,39 @@ extension TestSpec {
             t.equal(SetupAgent.resolve("claude-code"), .claude, "claude-code alias")
             t.equal(SetupAgent.resolve("anthropic"), .claude, "anthropic alias")
             t.equal(SetupAgent.resolve("Hermes"), .hermes, "canonical name resolves")
+            t.equal(SetupAgent.resolve("grok"), .cursor, "grok is Cursor")
+            t.equal(SetupAgent.resolve("GROK-BUILD"), .cursor, "grok-build is Cursor, case-insensitively")
+            t.equal(SetupAgent.resolve("gemini-cli"), .gemini, "gemini-cli alias")
+            t.equal(SetupAgent.resolve("open-code"), .opencode, "open-code alias")
             t.isNil(SetupAgent.resolve("frobnicate"), "unknown agent is nil")
-            t.equal(SetupAgent.allCases.count, 4, "four supported agents")
-            t.equal(SetupAgent.names, "claude, antigravity, codex, hermes", "names list")
+            t.equal(SetupAgent.allCases.count, 7, "seven supported agents")
+            t.equal(
+                SetupAgent.names,
+                "claude, antigravity, codex, hermes, cursor, gemini, opencode",
+                "names list"
+            )
+        },
+
+        TestCase("setupGeminiNeedsItsOwnSettingsFile") { t in
+            // Antigravity owns ~/.gemini too. Only the settings.json *file* marks a
+            // real Gemini CLI install, so an Antigravity-only user is never wired.
+            let home = makeHome()
+            defer { cleanup(home) }
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume", dryRun: true)
+
+            makeDirectory(".gemini/config", in: home)
+            t.equal(manager.detectedAgents(), [.antigravity], "antigravity only, not gemini")
+            t.equal(manager.isDetected(.gemini), false, "gemini is not detected without settings.json")
+
+            writeHome(".gemini/settings.json", "{}\n", in: home)
+            t.equal(manager.detectedAgents(), [.antigravity, .gemini], "settings.json adds gemini")
+
+            // A directory named settings.json is not the file Gemini CLI uses.
+            let second = makeHome()
+            defer { cleanup(second) }
+            makeDirectory(".gemini/settings.json", in: second)
+            let secondManager = SetupManager(homeDir: second, binaryPath: "/opt/agent-lume", dryRun: true)
+            t.equal(secondManager.isDetected(.gemini), false, "a directory at settings.json does not count")
         },
 
         TestCase("setupBinaryPathResolution") { t in
@@ -1249,6 +1286,277 @@ extension TestSpec {
             let before = try? Data(contentsOf: URL(fileURLWithPath: brew))
             _ = SetupManager.otherInstalledBinaries(activeBinaryPath: local, homeDir: home)
             t.equal(try? Data(contentsOf: URL(fileURLWithPath: brew)), before, "detection mutates nothing")
+        },
+
+        // MARK: - v1.5: Cursor (Grok Build)
+
+        TestCase("setupCursorHooksEditor") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            makeDirectory(".cursor", in: home)
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume")
+
+            // Fresh install.
+            let fresh = manager.install(agent: .cursor)
+            t.expect(fresh.detected, "Cursor detected")
+            t.equal(fresh.changes.count, 1, "one hooks file")
+            t.equal(fresh.changes.first?.status, .created, "hooks.json created")
+            guard let created = readHome(".cursor/hooks.json", in: home), let root = jsonObject(created) else {
+                t.expect(false, "hooks.json is readable JSON")
+                return
+            }
+            t.equal(root["version"] as? Int, 1, "schema version 1 is written")
+            t.equal(
+                commands(root),
+                ["/opt/agent-lume notify --agent grok --detach"],
+                "the stop hook runs the grok preset"
+            )
+
+            // Idempotent.
+            t.equal(manager.install(agent: .cursor).changes.first?.status, .unchanged, "second install is a no-op")
+
+            // Foreign hooks coexist and are never grafted onto.
+            let foreign = """
+            {
+              "version": 1,
+              "hooks": {
+                "beforeShellExecution": [
+                  { "command": "/usr/bin/true", "failClosed": true }
+                ],
+                "stop": [
+                  { "command": "/usr/local/bin/other-hook", "failClosed": true }
+                ]
+              }
+            }
+            """
+            writeHome(".cursor/hooks.json", foreign, in: home)
+            t.equal(manager.install(agent: .cursor).changes.first?.status, .updated, "foreign file updated")
+            guard let merged = readHome(".cursor/hooks.json", in: home), let mergedRoot = jsonObject(merged) else {
+                t.expect(false, "merged hooks.json is readable")
+                return
+            }
+            t.equal(mergedRoot["version"] as? Int, 1, "version stays 1")
+            let hooks = mergedRoot["hooks"] as? [String: Any]
+            let stop = hooks?["stop"] as? [[String: Any]] ?? []
+            t.equal(stop.count, 2, "foreign stop entry kept, ours added beside it")
+            t.equal(stop.first?["failClosed"] as? Bool, true, "foreign failClosed decision preserved")
+            t.equal(stop.first?["command"] as? String, "/usr/local/bin/other-hook", "foreign command untouched")
+            t.equal(stop.last?["command"] as? String, "/opt/agent-lume notify --agent grok --detach", "our entry appended")
+            let shell = hooks?["beforeShellExecution"] as? [[String: Any]] ?? []
+            t.equal(shell.first?["failClosed"] as? Bool, true, "beforeShellExecution untouched")
+
+            // A user's own binary that merely matches our name is not claimed.
+            writeHome(
+                ".cursor/hooks.json",
+                "{\"version\": 1, \"hooks\": {\"stop\": [{\"command\": \"/usr/bin/true\"}]}}\n",
+                in: home
+            )
+            t.equal(manager.remove(agent: .cursor).changes.first?.status, .unchanged, "foreign-only stop is left alone")
+
+            // Clean removal of our entry only.
+            _ = manager.install(agent: .cursor)
+            let removed = manager.remove(agent: .cursor)
+            t.equal(removed.changes.first?.status, .updated, "our entry removed")
+            guard let after = readHome(".cursor/hooks.json", in: home), let afterRoot = jsonObject(after) else {
+                t.expect(false, "hooks.json readable after removal")
+                return
+            }
+            t.equal(
+                commands(afterRoot),
+                ["/usr/bin/true"],
+                "only the foreign command survives removal"
+            )
+            t.equal(afterRoot["version"] as? Int, 1, "version is preserved on removal")
+
+            // Removing twice is a quiet no-op.
+            t.equal(manager.remove(agent: .cursor).changes.first?.status, .unchanged, "second removal changes nothing")
+        },
+
+        TestCase("setupCursorHooksRejectsBadShapes") { t in
+            // Malformed JSON is never rewritten; an array-typed hooks block is skipped.
+            t.equal(
+                CursorHooksEditor.apply(text: "{not json", binaryPath: "/opt/agent-lume").skipReason,
+                "existing hooks.json is not valid JSON — left untouched",
+                "invalid JSON is skipped"
+            )
+            t.isNotNil(
+                CursorHooksEditor.apply(text: "{\"hooks\": []}", binaryPath: "/opt/agent-lume").skipReason,
+                "an array hooks block is skipped"
+            )
+            t.isNotNil(
+                CursorHooksEditor.apply(text: "{\"hooks\": {\"stop\": {}}}", binaryPath: "/opt/agent-lume").skipReason,
+                "a non-array stop block is skipped"
+            )
+            t.isNotNil(CursorHooksEditor.remove(text: "{not json").skipReason, "remove on invalid JSON is skipped")
+            t.equal(CursorHooksEditor.remove(text: "{not json").changed, false, "invalid JSON stays untouched")
+        },
+
+        // MARK: - v1.5: Gemini CLI
+
+        TestCase("setupGeminiSettingsMerge") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            writeHome(
+                ".gemini/settings.json",
+                """
+                {
+                  "theme": "GitHub",
+                  "security": { "auth": { "selectedType": "oauth" } },
+                  "hooks": {
+                    "BeforeTool": [
+                      {
+                        "matcher": "write_file",
+                        "hooks": [
+                          { "name": "guard", "type": "command", "command": "/usr/bin/true", "timeout": 1000 }
+                        ]
+                      }
+                    ],
+                    "Notification": [
+                      {
+                        "matcher": "ToolPermission",
+                        "hooks": [
+                          { "name": "mine", "type": "command", "command": "/usr/local/bin/foreign" }
+                        ]
+                      }
+                    ]
+                  }
+                }
+                """,
+                in: home
+            )
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume")
+            let outcome = manager.install(agent: .gemini)
+            t.expect(outcome.detected, "Gemini CLI detected from settings.json")
+            t.equal(outcome.changes.first?.status, .updated, "settings.json updated")
+
+            guard let text = readHome(".gemini/settings.json", in: home), let root = jsonObject(text) else {
+                t.expect(false, "settings.json readable")
+                return
+            }
+            t.equal(root["theme"] as? String, "GitHub", "theme preserved")
+            t.isNotNil(root["security"], "security block preserved")
+            let hooks = root["hooks"] as? [String: Any]
+
+            let afterAgent = hooks?["AfterAgent"] as? [[String: Any]] ?? []
+            t.equal(afterAgent.count, 1, "one AfterAgent group")
+            let afterEntries = afterAgent.first?["hooks"] as? [[String: Any]] ?? []
+            t.equal(afterEntries.count, 1, "one AfterAgent entry")
+            t.equal(afterEntries.first?["command"] as? String, "/opt/agent-lume notify --agent gemini --detach", "gemini preset")
+            t.equal(afterEntries.first?["timeout"] as? Int, 5000, "5000 ms timeout")
+
+            let notification = hooks?["Notification"] as? [[String: Any]] ?? []
+            t.equal(notification.count, 2, "a foreign ToolPermission group is never grafted onto")
+            t.equal(notification.first?["matcher"] as? String, "ToolPermission", "foreign matcher intact")
+            t.equal(
+                (notification.first?["hooks"] as? [[String: Any]])?.count,
+                1,
+                "foreign group keeps exactly its own command"
+            )
+            t.equal(notification.last?["matcher"] as? String, "ToolPermission", "our group carries the matcher")
+            let approvalEntries = notification.last?["hooks"] as? [[String: Any]] ?? []
+            t.equal(approvalEntries.first?["command"] as? String, "/opt/agent-lume notify --agent approval --detach", "approval preset")
+            t.equal(approvalEntries.first?["timeout"] as? Int, 5000, "approval timeout")
+
+            let beforeTool = hooks?["BeforeTool"] as? [[String: Any]] ?? []
+            t.equal(beforeTool.count, 1, "unrelated hook groups untouched")
+
+            // Idempotent.
+            t.equal(manager.install(agent: .gemini).changes.first?.status, .unchanged, "second install is a no-op")
+
+            // Removal keeps every foreign key and drops only our hooks.
+            t.equal(manager.remove(agent: .gemini).changes.first?.status, .updated, "our hooks removed")
+            guard let cleaned = readHome(".gemini/settings.json", in: home), let cleanedRoot = jsonObject(cleaned) else {
+                t.expect(false, "settings.json readable after removal")
+                return
+            }
+            t.equal(cleanedRoot["theme"] as? String, "GitHub", "theme survives removal")
+            t.isNotNil(cleanedRoot["security"], "security survives removal")
+            let cleanedHooks = cleanedRoot["hooks"] as? [String: Any]
+            t.isNil(cleanedHooks?["AfterAgent"], "our AfterAgent group is gone")
+            t.equal((cleanedHooks?["Notification"] as? [Any])?.count, 1, "foreign Notification group survives")
+            t.equal((cleanedHooks?["BeforeTool"] as? [Any])?.count, 1, "BeforeTool survives")
+            t.expect(!commands(cleanedRoot).contains { $0.contains("agent-lume") }, "no agent-lume command remains")
+        },
+
+        TestCase("setupGeminiRejectsBadShapes") { t in
+            t.isNotNil(
+                GeminiCLISettingsEditor.apply(text: "{not json", binaryPath: "/opt/agent-lume").skipReason,
+                "invalid JSON is skipped"
+            )
+            t.isNotNil(
+                GeminiCLISettingsEditor.apply(text: "{\"hooks\": {\"AfterAgent\": 3}}", binaryPath: "/opt/agent-lume").skipReason,
+                "a non-array hook block is skipped"
+            )
+            t.equal(GeminiCLISettingsEditor.apply(text: nil, binaryPath: "/bin/x").changed, true, "a nil file is a fresh install")
+        },
+
+        // MARK: - v1.5: OpenCode
+
+        TestCase("setupOpenCodePluginEditor") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            makeDirectory(".config/opencode", in: home)
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume")
+
+            let fresh = manager.install(agent: .opencode)
+            t.expect(fresh.detected, "OpenCode detected")
+            t.equal(fresh.changes.first?.status, .created, "plugin created")
+            guard let plugin = readHome(".config/opencode/plugins/agent-lume.js", in: home) else {
+                t.expect(false, "plugin file exists")
+                return
+            }
+            t.expect(plugin.hasPrefix(OpenCodePluginEditor.managedMarker), "managed marker leads the file")
+            t.expect(plugin.contains("session.idle"), "idle completion wired")
+            t.expect(plugin.contains("session.error"), "error wired")
+            t.expect(plugin.contains("permission.updated"), "permission.updated wired")
+            t.expect(plugin.contains("permission.asked"), "permission.asked wired")
+            t.expect(plugin.contains("/opt/agent-lume"), "absolute binary path embedded")
+            t.expect(plugin.contains("--detach"), "fires detached")
+
+            t.equal(manager.install(agent: .opencode).changes.first?.status, .unchanged, "second install is a no-op")
+
+            // A hand-written plugin is never overwritten...
+            let handwritten = "export const Mine = async () => ({});\n"
+            writeHome(".config/opencode/plugins/agent-lume.js", handwritten, in: home)
+            let skipped = manager.install(agent: .opencode)
+            t.equal(skipped.changes.first?.status, .skipped, "hand-written plugin install is skipped")
+            t.equal(readHome(".config/opencode/plugins/agent-lume.js", in: home), handwritten, "hand-written plugin untouched")
+
+            // ...and never deleted.
+            let refused = manager.remove(agent: .opencode)
+            t.equal(refused.changes.first?.status, .skipped, "hand-written plugin removal is refused")
+            t.equal(readHome(".config/opencode/plugins/agent-lume.js", in: home), handwritten, "hand-written plugin survives remove")
+
+            // A managed plugin is deleted cleanly, and removing twice is a no-op.
+            try? FileManager.default.removeItem(at: home.appendingPathComponent(".config/opencode/plugins/agent-lume.js"))
+            t.equal(manager.install(agent: .opencode).changes.first?.status, .created, "managed plugin recreated")
+            let removed = manager.remove(agent: .opencode)
+            t.equal(removed.changes.first?.status, .removed, "managed plugin deleted")
+            t.expect(!existsHome(".config/opencode/plugins/agent-lume.js", in: home), "file is gone")
+            t.equal(manager.remove(agent: .opencode).changes.first?.status, .absent, "second removal is absent")
+        },
+
+        TestCase("setupDryRunNeverWritesNewAgents") { t in
+            let home = makeHome()
+            defer { cleanup(home) }
+            makeDirectory(".cursor", in: home)
+            makeDirectory(".config/opencode", in: home)
+            writeHome(".gemini/settings.json", "{}\n", in: home)
+            let manager = SetupManager(homeDir: home, binaryPath: "/opt/agent-lume", dryRun: true)
+
+            let outcomes = manager.install(agents: [.cursor, .gemini, .opencode])
+            t.equal(
+                outcomes.map { $0.changes.first?.status },
+                [.created, .updated, .created],
+                "dry run reports the plan (settings.json already exists)"
+            )
+            t.expect(!existsHome(".cursor/hooks.json", in: home), "no hooks.json written")
+            t.equal(readHome(".gemini/settings.json", in: home), "{}\n", "settings.json untouched")
+            t.expect(!existsHome(".config/opencode/plugins/agent-lume.js", in: home), "no plugin written")
+            let cursorFiles = (try? FileManager.default.contentsOfDirectory(
+                atPath: home.appendingPathComponent(".cursor").path
+            )) ?? []
+            t.equal(cursorFiles.count, 0, "no backups or strays under ~/.cursor")
         },
     ]
 }

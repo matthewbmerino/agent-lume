@@ -1,8 +1,8 @@
 # agent-lume
 
-A glow around the edge of your screen when an AI agent finishes, needs approval, or fails.
+A glow around the edge of your screen, camera notch, active window, or cursor when an AI agent finishes, needs approval, or fails.
 
-Native Swift. No dependencies, no network, no telemetry. Built for macOS: curves around the MacBook notch, taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, stays invisible on screen shares, and respects Reduce Motion.
+Native Swift. No dependencies, no network, no telemetry. Built for macOS: curves around the MacBook notch (or hugs the notch itself), taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, adapts to Light and Dark Mode, pairs with subtle Force Touch trackpad haptics, defers during full-screen presentations, stays invisible on screen shares, and respects Reduce Motion.
 
 ![Seven presets: Antigravity / Gemini CLI, Claude Code, Codex, Grok Build, Hermes, Approval needed, Error state](assets/presets.png)
 
@@ -40,11 +40,12 @@ Build from source instead: `git clone https://github.com/matthewbmerino/agent-lu
 ## Setup
 
 ```bash
-agent-lume setup           # auto-detects Claude Code, Antigravity, Codex & Hermes
+agent-lume setup           # auto-detects Claude Code, Antigravity, Codex, Hermes, Cursor, Gemini CLI & OpenCode
 agent-lume setup --remove  # cleanly remove hooks anytime
+agent-lume status          # one-screen, read-only health check (alias: doctor)
 ```
 
-`setup` merges into each agent's own config, leaves existing hooks alone, backs each file up to `.bak-agent-lume`, installs a lightweight one-shot login LaunchAgent (`com.agent-lume.login`) so hooks self-heal automatically after every reboot without keeping a resident daemon running, and lets you pick **`calm`** (default) or **`lively`** mode. Add `--dry-run` to preview without writing, `--no-login` to skip the LaunchAgent, `--mode lively --yes` for non-interactive setup, or name agents explicitly: `agent-lume setup claude codex`.
+`setup` merges into each agent's own config, leaves existing hooks alone, backs each file up to `.bak-agent-lume`, installs a lightweight one-shot login LaunchAgent (`com.agent-lume.login`) so hooks self-heal automatically after every reboot without keeping a resident daemon running, and lets you pick **`calm`** (default) or **`lively`** mode. Add `--dry-run` to preview without writing, `--no-login` to skip the LaunchAgent, `--mode lively --yes` for non-interactive setup, or name agents explicitly: `agent-lume setup claude codex cursor gemini opencode`.
 
 ## Calm vs. lively mode
 
@@ -68,20 +69,32 @@ Prefer to wire the hooks yourself? Each file in [`hooks/`](hooks) is safe to mer
 
 **Hermes**: merge [`hooks/hermes-hooks.yaml`](hooks/hermes-hooks.yaml) into `~/.hermes/config.yaml`. It wires `on_session_end` and the observer-only `on_human_input_request` (approvals, `clarify`, sudo prompts, MCP elicitations).
 
+**Cursor / Grok Build**: merge [`hooks/cursor-hooks.json`](hooks/cursor-hooks.json) into `~/.cursor/hooks.json`.
+
+**Gemini CLI**: merge [`hooks/gemini-cli-hooks.json`](hooks/gemini-cli-hooks.json) into `~/.gemini/settings.json`.
+
+**OpenCode**: drop [`hooks/opencode-plugin.js`](hooks/opencode-plugin.js) into `~/.config/opencode/plugins/agent-lume.js`.
+
 Each hook answers on stdout and exits 0 immediately; Antigravity's `PreToolUse` gets `{"decision":"allow"}`, every other event gets `{}`, and any glow is drawn by a detached child, so the agent is never held up. Mid-flow questions in every harness fire the `approval` glow, which breaks through `calm` mode.
 
 ## Use
 
 ```bash
 agent-lume notify --agent claude
-agent-lume notify --agent error
-agent-lume notify --agent claude --display cursor
-agent-lume showcase
+agent-lume notify --agent claude --shape notch      # hug only the MacBook camera notch
+agent-lume notify --agent claude --shape pointer    # quiet ribbon gliding around your cursor
+agent-lume notify --agent claude --display window   # halo around the calling app's window
+agent-lume run --min-duration 20 --awake -- make    # wrap any command & glow on exit
+agent-lume status                                   # read-only diagnostics (alias: doctor)
+agent-lume showcase [--shape bezel|notch|pointer]
 ```
 
 `notify` draws once and exits. Add `--detach` to return immediately, or `--dry-run` to print the resolved plan without drawing.
 
-`--display all|cursor|main` picks the screen: everything (default), the display under the pointer, or the main display.
+- `--display all|cursor|main|window` picks the target: every screen (default), the display under the pointer, the main display, or a floating halo around the calling agent's own window.
+- `--shape bezel|notch|pointer` picks the light footprint: full screen edge (default), a tight camera-notch halo (gracefully falling back to `bezel` on external/clamshell displays), or a single quiet C∞ Bézier ribbon that moves with your cursor (replaying as `bezel` after sleep/away).
+- `agent-lume run` preserves your command's exact exit code and stdio, glowing your chosen preset on success and `error` on failure.
+- Approvals (`approval`), errors (`error`), and Touch ID approvals (`--hold` + `SIGUSR1`) pair with subtle Force Touch trackpad haptics (disable with `"haptics": false` or `AGENT_LUME_HAPTICS=0`). Routine completions automatically defer while Keynote, PowerPoint, QuickTime, VLC, IINA, or Apple TV is full-screen.
 
 ## Away and sleep
 
@@ -150,7 +163,9 @@ A borderless, click-through window on each display holds a full-screen `CAMetalL
 ```json
 {
   "mode": "calm",
+  "shape": "bezel",
   "display": "all",
+  "haptics": true,
   "revisit": { "enabled": true, "idleSeconds": 180, "maxWaitSeconds": 28800 },
   "awake": { "ttlSeconds": 3600, "minBatteryPercent": 20 },
   "presets": { "claude": { "color": "#D97757", "durationMs": 2200 } }
@@ -163,7 +178,7 @@ Configs written by v1.1.0 keep working untouched.
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 93 cases, 1326 assertions
+./scripts/test.sh              # 133 cases, 1784 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 

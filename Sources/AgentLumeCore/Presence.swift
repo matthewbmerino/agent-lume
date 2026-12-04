@@ -10,6 +10,10 @@ public enum DisplayTarget: String, Codable, Equatable, CaseIterable {
     case all
     case cursor
     case main
+    /// A tight halo locked to the calling agent's own window instead of the
+    /// whole screen. Resolved by `WindowLocator`; when no ancestor window can be
+    /// found the actuator quietly falls back to `.cursor`.
+    case window
 
     /// Lenient parser for CLI / config values.
     public static func resolve(_ raw: String) -> DisplayTarget? {
@@ -26,7 +30,10 @@ public enum DisplayTarget: String, Codable, Equatable, CaseIterable {
         switch target {
         case .all:
             return Array(frames.indices)
-        case .cursor:
+        case .cursor, .window:
+            // `.window` only reaches the screen selector after `WindowLocator`
+            // failed; painting on the display under the pointer is the calmest
+            // possible fallback.
             if let mouseLocation, let hit = frames.firstIndex(where: { $0.contains(mouseLocation) }) {
                 return [hit]
             }
@@ -144,6 +151,9 @@ public struct PendingAura: Codable, Equatable {
     /// expires after a night with the lid closed. Optional so pre-existing queues
     /// and caller-supplied timestamps keep decoding/behaving as before.
     public var uptimeAtCreatedAt: Double?
+    /// Optical surface the glow was requested with. Optional so queues written by
+    /// older builds (no `shape` key) still decode; unknown values drop to nil.
+    public var shape: AuraShape?
 
     public init(
         agent: String,
@@ -153,7 +163,8 @@ public struct PendingAura: Codable, Equatable {
         display: DisplayTarget = .all,
         priority: Int? = nil,
         createdAt: Double = Date().timeIntervalSince1970,
-        uptimeAtCreatedAt: Double? = nil
+        uptimeAtCreatedAt: Double? = nil,
+        shape: AuraShape? = nil
     ) {
         self.agent = agent
         self.colorHex = colorHex
@@ -163,6 +174,35 @@ public struct PendingAura: Codable, Equatable {
         self.priority = priority ?? PendingAura.priority(for: agent)
         self.createdAt = createdAt
         self.uptimeAtCreatedAt = uptimeAtCreatedAt
+        self.shape = shape
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case agent
+        case colorHex
+        case colors
+        case durationMs
+        case display
+        case priority
+        case createdAt
+        case uptimeAtCreatedAt
+        case shape
+    }
+
+    /// `shape` decodes leniently: a legacy payload without the key (or with an
+    /// unknown value) keeps the entry instead of failing the whole queue.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        agent = try container.decode(String.self, forKey: .agent)
+        colorHex = try container.decode(String.self, forKey: .colorHex)
+        colors = try container.decodeIfPresent([String].self, forKey: .colors) ?? []
+        durationMs = try container.decode(Int.self, forKey: .durationMs)
+        display = try container.decodeIfPresent(DisplayTarget.self, forKey: .display) ?? .all
+        priority = try container.decodeIfPresent(Int.self, forKey: .priority)
+            ?? PendingAura.priority(for: agent)
+        createdAt = try container.decode(Double.self, forKey: .createdAt)
+        uptimeAtCreatedAt = try container.decodeIfPresent(Double.self, forKey: .uptimeAtCreatedAt)
+        shape = try? container.decodeIfPresent(AuraShape.self, forKey: .shape)
     }
 
     /// Age on whichever clock is younger. A negative uptime delta means the Mac
@@ -182,6 +222,14 @@ public struct PendingAura: Codable, Equatable {
         case "error": return 2
         default: return 1
         }
+    }
+
+    /// Pointer alerts anchor to the live cursor; after sleep or an away gap the
+    /// cursor sits at a stale spot, so revisit replays pointer glows on the bezel
+    /// instead of making a returning user hunt for a parked pool of light.
+    public static func replayShape(for shape: AuraShape?) -> AuraShape {
+        let resolved = shape ?? AuraShape.defaultShape
+        return resolved == .pointer ? .bezel : resolved
     }
 }
 
@@ -301,13 +349,16 @@ public enum RevisitWaiter {
     public static let lockName = "revisit.lock"
     public static let unlockNotification = Notification.Name("com.apple.screenIsUnlocked")
 
-    /// Pure gating rule: never replay onto a locked, sleeping or off-console session.
+    /// Pure gating rule: never replay onto a locked, sleeping, off-console or
+    /// actively presenting session.
     public static func shouldReplay(
         snapshot: PresenceSnapshot,
         wasTriggeredByWakeOrUnlock: Bool,
-        idleThresholdSeconds: Int
+        idleThresholdSeconds: Int,
+        presentationActive: Bool = false
     ) -> Bool {
         if snapshot.isScreenLocked || snapshot.isDisplayAsleep || !snapshot.isOnConsole { return false }
+        if presentationActive { return false }
         if wasTriggeredByWakeOrUnlock { return true }
         // The human just moved the mouse or typed.
         return snapshot.idleSeconds < min(5.0, Double(max(idleThresholdSeconds, 1)))
@@ -326,7 +377,8 @@ public enum RevisitWaiter {
         maxWaitSeconds: Int,
         idleThresholdSeconds: Int,
         presence: PresenceProvider = LivePresenceProvider(),
-        onReplay: ((PendingAura) -> Void)? = nil
+        onReplay: ((PendingAura) -> Void)? = nil,
+        isPresentationActive: () -> Bool = { OverlayEtiquette.livePresentationActive() }
     ) -> Int32 {
         guard let lock = FileLockHandle(url: stateDir.appendingPathComponent(lockName)) else { return 0 }
         defer { lock.close() }
@@ -351,7 +403,8 @@ public enum RevisitWaiter {
             if shouldReplay(
                 snapshot: presence.snapshot(),
                 wasTriggeredByWakeOrUnlock: signals.triggered,
-                idleThresholdSeconds: idleThresholdSeconds
+                idleThresholdSeconds: idleThresholdSeconds,
+                presentationActive: isPresentationActive()
             ) {
                 // Let the unlock / wake animation settle before painting.
                 guard settle(seconds: 0.35) else { return 0 }
@@ -364,7 +417,13 @@ public enum RevisitWaiter {
                             colorHex: item.colorHex,
                             colors: item.colors,
                             durationMs: item.durationMs,
-                            display: item.display
+                            display: item.display,
+                            agent: item.agent,
+                            motionStyle: AuraMotionStyle.resolve(preset: item.agent),
+                            // Every production caller injects a config-aware
+                            // `onReplay`, so this default only covers a legacy
+                            // queue entry replayed by a bare waiter.
+                            shape: PendingAura.replayShape(for: item.shape)
                         )
                     )
                 }

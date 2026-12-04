@@ -12,7 +12,9 @@ import CoreGraphics
 import ImageIO
 import UniformTypeIdentifiers
 
-struct Preset: Decodable {
+// Named DemoPreset so the offscreen tool can be typechecked in the same
+// compilation unit as AgentLumeCore, which owns the public `Preset` model.
+struct DemoPreset: Decodable {
     let slug: String
     let name: String
     let subtitle: String
@@ -20,7 +22,8 @@ struct Preset: Decodable {
     let duration: Double
 }
 
-// Matches CausticUniforms in MetalAura.swift: 176 bytes, 16-byte aligned.
+// Matches CausticUniforms in MetalAura.swift: 192 bytes, 16-byte aligned
+// (64-byte prologue + eight float4 palette slots).
 struct Uniforms {
     var resolution: SIMD2<Float>
     var time: Float
@@ -30,6 +33,10 @@ struct Uniforms {
     var edrHeadroom: Float
     var cornerRadius: Float
     var notchRect: SIMD4<Float>
+    var motionStyle: Int32
+    var lightMode: Int32
+    var greenlightTime: Float
+    var notchScale: Float
     var c0: SIMD4<Float>
     var c1: SIMD4<Float>
     var c2: SIMD4<Float>
@@ -38,6 +45,16 @@ struct Uniforms {
     var c5: SIMD4<Float>
     var c6: SIMD4<Float>
     var c7: SIMD4<Float>
+}
+
+/// The shader's `motionStyle` integer per demo preset: approval and error keep
+/// their own choreography, everything else blooms from the notch.
+func motionStyle(for slug: String) -> Int32 {
+    switch slug {
+    case "approval": return 1
+    case "error": return 2
+    default: return 0
+    }
 }
 
 func fail(_ message: String) -> Never {
@@ -100,10 +117,10 @@ while index < args.count {
 }
 
 guard let presetsPath else { fail("--presets is required") }
-let presets: [Preset]
+let presets: [DemoPreset]
 do {
     let data = try Data(contentsOf: URL(fileURLWithPath: presetsPath))
-    presets = try JSONDecoder().decode([Preset].self, from: data)
+    presets = try JSONDecoder().decode([DemoPreset].self, from: data)
 } catch {
     fail("cannot read presets: \(error)")
 }
@@ -180,7 +197,7 @@ func writePNG(_ image: CGImage, to url: URL) {
 // MARK: - Render
 
 print("demo-frames: \(width)x\(height) @ \(fps)fps, uniform stride \(MemoryLayout<Uniforms>.stride)")
-if MemoryLayout<Uniforms>.stride != 176 { fail("uniform layout drift") }
+if MemoryLayout<Uniforms>.stride != 192 { fail("uniform layout drift") }
 
 let fileManager = FileManager.default
 let root = URL(fileURLWithPath: outPath, isDirectory: true)
@@ -219,6 +236,12 @@ for preset in presets {
             edrHeadroom: 1.0,
             cornerRadius: cornerRadius,
             notchRect: SIMD4<Float>(0, notchWidth, notchHeight, notchRadius),
+            motionStyle: motionStyle(for: preset.slug),
+            lightMode: 0,
+            // -1 disables the Touch ID greenlight morph; demo frames only ever
+            // show the entry choreography.
+            greenlightTime: -1.0,
+            notchScale: 0,
             c0: padded[0], c1: padded[1], c2: padded[2], c3: padded[3],
             c4: padded[4], c5: padded[5], c6: padded[6], c7: padded[7]
         )

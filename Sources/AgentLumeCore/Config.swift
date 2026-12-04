@@ -353,6 +353,12 @@ public struct PulseConfig: Codable, Equatable {
     public var display: DisplayTarget?
     public var revisit: RevisitConfig?
     public var awake: AwakeConfig?
+    /// Subtle Force Touch trackpad ticks on approval / error. Optional so the
+    /// default JSON stays byte-identical for existing configs.
+    public var haptics: Bool?
+    /// Optical surface: `bezel` (full perimeter) or `notch` (camera halo).
+    /// Optional so a v1.4.0 config without the key keeps decoding untouched.
+    public var shape: AuraShape?
 
     public init(
         version: Int = 1,
@@ -360,7 +366,9 @@ public struct PulseConfig: Codable, Equatable {
         mode: NotificationMode? = nil,
         display: DisplayTarget? = nil,
         revisit: RevisitConfig? = nil,
-        awake: AwakeConfig? = nil
+        awake: AwakeConfig? = nil,
+        haptics: Bool? = nil,
+        shape: AuraShape? = nil
     ) {
         self.version = version
         self.presets = presets
@@ -368,6 +376,8 @@ public struct PulseConfig: Codable, Equatable {
         self.display = display
         self.revisit = revisit
         self.awake = awake
+        self.haptics = haptics
+        self.shape = shape
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -377,6 +387,8 @@ public struct PulseConfig: Codable, Equatable {
         case display
         case revisit
         case awake
+        case haptics
+        case shape
     }
 
     /// A typo in one of the v1.2 keys must not silently discard the user's whole preset
@@ -393,6 +405,8 @@ public struct PulseConfig: Codable, Equatable {
         display = try? container.decodeIfPresent(DisplayTarget.self, forKey: .display)
         revisit = try? container.decodeIfPresent(RevisitConfig.self, forKey: .revisit)
         awake = try? container.decodeIfPresent(AwakeConfig.self, forKey: .awake)
+        haptics = try? container.decodeIfPresent(Bool.self, forKey: .haptics)
+        shape = try? container.decodeIfPresent(AuraShape.self, forKey: .shape)
     }
 
     // MARK: Resolved values (v1.1.0 configs lack the new keys entirely)
@@ -418,6 +432,12 @@ public struct PulseConfig: Codable, Equatable {
     public var resolvedAwakeMinBatteryPercent: Int {
         min(max(awake?.minBatteryPercent ?? AwakeConfig.defaultMinBatteryPercent, 0), 100)
     }
+
+    /// Haptics default on; a config that says `"haptics": false` opts out.
+    public var resolvedHapticsEnabled: Bool { haptics ?? true }
+
+    /// Optical surface: unset means the classic full-perimeter bezel wash.
+    public var resolvedShape: AuraShape { shape ?? AuraShape.defaultShape }
 
     public static var defaultConfig: PulseConfig {
         var presets: [String: PresetOverride] = [:]
@@ -487,6 +507,8 @@ public struct PulseConfig: Codable, Equatable {
         if let display = user.display { merged.display = display }
         merged.revisit = RevisitConfig.merge(base: base.revisit, user: user.revisit)
         merged.awake = AwakeConfig.merge(base: base.awake, user: user.awake)
+        if let haptics = user.haptics { merged.haptics = haptics }
+        if let shape = user.shape { merged.shape = shape }
         return merged
     }
 
@@ -611,6 +633,8 @@ public struct PulseRequest: Equatable {
     public var display: DisplayTarget
     public var revisit: Bool
     public var revisitIdleSeconds: Int
+    /// Optical surface for this aura (`bezel` or `notch`).
+    public var shape: AuraShape
 
     public init(
         preset: Preset,
@@ -620,7 +644,8 @@ public struct PulseRequest: Equatable {
         sourceAgent: String? = nil,
         display: DisplayTarget = .all,
         revisit: Bool = true,
-        revisitIdleSeconds: Int = RevisitConfig.defaultIdleSeconds
+        revisitIdleSeconds: Int = RevisitConfig.defaultIdleSeconds,
+        shape: AuraShape = AuraShape.defaultShape
     ) {
         self.agent = preset.name
         self.colorHex = preset.colorHex
@@ -633,6 +658,7 @@ public struct PulseRequest: Equatable {
         self.display = display
         self.revisit = revisit
         self.revisitIdleSeconds = max(revisitIdleSeconds, 0)
+        self.shape = shape
     }
 
     /// Builds the final request from a preset + CLI overrides.
@@ -646,7 +672,8 @@ public struct PulseRequest: Equatable {
         sourceAgent: String? = nil,
         display: DisplayTarget = .all,
         revisit: Bool = true,
-        revisitIdleSeconds: Int = RevisitConfig.defaultIdleSeconds
+        revisitIdleSeconds: Int = RevisitConfig.defaultIdleSeconds,
+        shape: AuraShape = AuraShape.defaultShape
     ) -> PulseRequest? {
         var finalPreset = preset
         if let colorsCSV {
@@ -666,7 +693,8 @@ public struct PulseRequest: Equatable {
             sourceAgent: sourceAgent,
             display: display,
             revisit: revisit,
-            revisitIdleSeconds: revisitIdleSeconds
+            revisitIdleSeconds: revisitIdleSeconds,
+            shape: shape
         )
     }
 }

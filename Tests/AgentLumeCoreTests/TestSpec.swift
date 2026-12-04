@@ -16,4 +16,6 @@ public enum TestSpec {
         + setupAndBootCases
         + presenceAndAwakeCases
         + renderingAndCoordinatorCases
+        + notchShapeCases
+        + pointerShapeCases
 }

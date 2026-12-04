@@ -431,9 +431,13 @@ extension TestSpec {
             for word in ["caps", "haptic", "sidepulse", "backlight", "channels", "--blinks", "--style"] {
                 t.expect(!usage.contains(word), "usage is free of '\(word)'")
             }
-            for style in ["notch", "horizon", "deck", "orb", "glass"] {
+            for style in ["horizon", "deck", "orb", "glass"] {
                 t.expect(!usage.contains(style), "usage is free of the '\(style)' style")
             }
+            // v1.4.0 brings `notch` back, but as an orthogonal *shape* (`--shape
+            // <bezel|notch|pointer>`), not the retired `--style` value it used to be.
+            t.expect(usage.contains("--shape <bezel|notch|pointer>"), "usage documents the --shape surface")
+            t.expect(!usage.contains("--style notch"), "notch is never a retired --style value")
             t.expect(usage.contains("glow"), "usage still describes the glow")
             t.expect(usage.contains("--colors"), "usage documents --colors")
             t.expect(usage.contains("--duration"), "usage documents --duration")
@@ -896,6 +900,275 @@ extension TestSpec {
 
             t.expect(CLIParser.usageText.contains("agent-lume boot"), "usage documents boot")
             t.expect(CLIParser.usageText.contains("--no-login"), "usage documents --no-login")
+        },
+
+        // MARK: - v1.5: window display, run, status
+
+        TestCase("cliParsingWindowDisplay") { t in
+            if case let .notify(options)? = try? CLIParser.parse(["notify", "--agent", "claude", "--display", "window"]) {
+                t.equal(options.display, .window, "notify accepts --display window")
+            } else {
+                t.expect(false, "notify --display window did not parse")
+            }
+            if case let .showcase(show)? = try? CLIParser.parse(["showcase", "--display", "WINDOW"]) {
+                t.equal(show.display, .window, "showcase accepts --display window")
+            } else {
+                t.expect(false, "showcase --display window did not parse")
+            }
+            t.expect(CLIParser.usageText.contains("window"), "usage documents the window target")
+        },
+
+        TestCase("cliParsingRunCommand") { t in
+            if case let .run(options)? = try? CLIParser.parse([
+                "run", "--min-duration", "20", "--awake", "--agent", "CLAUDE",
+                "--display", "window", "--", "/bin/echo", "hi", "--not-our-flag",
+            ]) {
+                t.equal(options.minDurationSeconds, 20, "--min-duration parsed")
+                t.expect(options.keepAwake, "--awake parsed")
+                t.equal(options.agent, "claude", "--agent lowercased")
+                t.equal(options.display, .window, "--display parsed")
+                t.equal(options.command, ["/bin/echo", "hi", "--not-our-flag"], "everything after -- is passed through")
+            } else {
+                t.expect(false, "run did not parse")
+            }
+
+            if case let .run(defaults)? = try? CLIParser.parse(["run", "--", "make", "test"]) {
+                t.equal(defaults.minDurationSeconds, 0, "min duration defaults to 0")
+                t.equal(defaults.keepAwake, false, "awake defaults to off")
+                t.equal(defaults.agent, "custom", "agent defaults to the neutral custom preset")
+                t.isNil(defaults.display, "display defaults to the config")
+                t.equal(defaults.command, ["make", "test"], "command kept verbatim")
+            } else {
+                t.expect(false, "plain run did not parse")
+            }
+
+            // A wrapped command keeps its own flags, even ones we also own.
+            if case let .run(inner)? = try? CLIParser.parse(["run", "--", "tool", "--display", "window", "--help"]) {
+                t.equal(inner.command, ["tool", "--display", "window", "--help"], "wrapper flags inside the command are not consumed")
+                t.isNil(inner.display, "the wrapped --display is not ours")
+            } else {
+                t.expect(false, "run passthrough did not parse")
+            }
+
+            t.throwsError({ _ = try CLIParser.parse(["run"]) }, "run requires a command")
+            t.throwsError({ _ = try CLIParser.parse(["run", "--min-duration", "-3", "--", "true"]) }, "a negative min duration is rejected")
+            t.throwsError({ _ = try CLIParser.parse(["run", "--min-duration", "abc", "--", "true"]) }, "a non-numeric min duration is rejected")
+            t.throwsError({ _ = try CLIParser.parse(["run", "--wat", "--", "true"]) }, "run rejects unknown flags")
+            t.throwsError({ _ = try CLIParser.parse(["run", "--min-duration"]) }, "run rejects a missing min duration value")
+            t.expect(CLIParser.usageText.contains("agent-lume run"), "usage documents run")
+        },
+
+        TestCase("cliParsingStatusCommand") { t in
+            t.equal(try? CLIParser.parse(["status"]), .status, "status parses")
+            t.equal(try? CLIParser.parse(["doctor"]), .status, "doctor is an alias for status")
+            t.throwsError({ _ = try CLIParser.parse(["status", "--verbose"]) }, "status rejects extra arguments")
+            t.throwsError({ _ = try CLIParser.parse(["doctor", "extra"]) }, "doctor rejects extra arguments")
+            t.expect(CLIParser.usageText.contains("agent-lume status"), "usage documents status")
+            t.expect(CLIParser.usageText.contains("doctor"), "usage documents the doctor alias")
+        },
+
+        // MARK: - v1.5: long-command runner
+
+        TestCase("longCommandDecisionTable") { t in
+            t.equal(
+                LongCommand.notifyPreset(exitCode: 0, elapsedSeconds: 10, minDurationSeconds: 0, successPreset: "claude"),
+                "claude",
+                "success glows the requested preset"
+            )
+            t.equal(
+                LongCommand.notifyPreset(exitCode: 0, elapsedSeconds: 10, minDurationSeconds: 0, successPreset: "cursor"),
+                "grok",
+                "an aliased success preset is canonicalised"
+            )
+            t.equal(
+                LongCommand.notifyPreset(exitCode: 3, elapsedSeconds: 10, minDurationSeconds: 0, successPreset: "claude"),
+                "error",
+                "a failure always glows error"
+            )
+            t.isNil(
+                LongCommand.notifyPreset(exitCode: 0, elapsedSeconds: 1, minDurationSeconds: 5, successPreset: "claude"),
+                "a command under the floor stays silent"
+            )
+            t.equal(
+                LongCommand.notifyPreset(exitCode: 0, elapsedSeconds: 5, minDurationSeconds: 5, successPreset: "claude"),
+                "claude",
+                "exactly the floor still glows"
+            )
+            t.equal(
+                LongCommand.notifyPreset(exitCode: 1, elapsedSeconds: 30, minDurationSeconds: -10, successPreset: "claude"),
+                "error",
+                "a negative floor is clamped to zero"
+            )
+
+            t.equal(LongCommand.exitCode(for: 15, reason: .uncaughtSignal), 143, "a signal becomes 128 + sig")
+            t.equal(LongCommand.exitCode(for: 0, reason: .exit), 0, "a clean exit is 0")
+            t.equal(LongCommand.exitCode(for: 42, reason: .exit), 42, "a normal status is passed through")
+            t.equal(LongCommand.commandNotFoundExitCode, 127, "a missing command is 127")
+
+            t.equal(
+                LongCommand.notifyArguments(preset: "error", display: .window),
+                ["notify", "--agent", "error", "--detach", "--display", "window"],
+                "notify arguments carry the display"
+            )
+            t.equal(
+                LongCommand.notifyArguments(preset: "claude", display: nil),
+                ["notify", "--agent", "claude", "--detach"],
+                "no display flag when the config decides"
+            )
+        },
+
+        TestCase("longCommandRunnerExecutesAndAnnounces") { t in
+            var notified: [[String]] = []
+            let assertion = MockAssertion()
+            let runner = LongCommandRunner(
+                notify: { notified.append($0); return true },
+                makeAssertion: { assertion }
+            )
+
+            var success = RunOptions()
+            success.command = ["/bin/sh", "-c", "exit 0"]
+            success.agent = "claude"
+            let ok = runner.run(success)
+            t.equal(ok.exitCode, 0, "a clean child exits 0")
+            t.equal(ok.notifyPreset, "claude", "the success preset is announced")
+            t.equal(ok.elapsedSeconds >= 0, true, "elapsed time is measured")
+            t.equal(notified, [["notify", "--agent", "claude", "--detach"]], "one detached notify")
+            t.equal(assertion.acquires, 0, "--awake is off by default")
+
+            var failure = RunOptions()
+            failure.command = ["/bin/sh", "-c", "exit 3"]
+            let bad = runner.run(failure)
+            t.equal(bad.exitCode, 3, "the child's exact exit code is returned")
+            t.equal(bad.notifyPreset, "error", "a failure glows error")
+            t.equal(notified.last, ["notify", "--agent", "error", "--detach"], "the error notify is detached")
+
+            // Under the floor: nothing is announced.
+            var quick = RunOptions()
+            quick.command = ["/bin/sh", "-c", "exit 0"]
+            quick.minDurationSeconds = 30
+            let before = notified.count
+            let skipped = runner.run(quick)
+            t.equal(skipped.exitCode, 0, "the exit code is still exact")
+            t.isNil(skipped.notifyPreset, "a fast command stays silent")
+            t.equal(notified.count, before, "no notify was spawned")
+
+            // A command that does not exist.
+            var missing = RunOptions()
+            missing.command = ["/nonexistent/agent-lume-test-binary"]
+            let notFound = runner.run(missing)
+            t.equal(notFound.exitCode, LongCommand.commandNotFoundExitCode, "a missing binary is 127")
+            t.isNil(notFound.notifyPreset, "a missing binary never announces")
+            t.equal(notified.count, before, "still no notify")
+
+            // --awake takes and releases exactly one assertion around the child.
+            var awake = RunOptions()
+            awake.command = ["/bin/sh", "-c", "exit 0"]
+            awake.keepAwake = true
+            _ = runner.run(awake)
+            t.equal(assertion.acquires, 1, "one keep-awake assertion acquired")
+            t.equal(assertion.releases, 1, "the assertion is released even on the success path")
+
+            // An empty command is a usage error, not a crash.
+            let empty = runner.run(RunOptions())
+            t.equal(empty.exitCode, 2, "no command is a usage error")
+            t.isNil(empty.notifyPreset, "no command never announces")
+        },
+
+        // MARK: - v1.5: status
+
+        TestCase("statusReportFormatting") { t in
+            var report = StatusReport(version: "1.5.0", binaryPath: "/Users/x/bin/agent-lume")
+            t.equal(StatusFormatter.displayText(report), "headless (no displays)", "no profile is headless")
+
+            report.profile = DisplayProfile(
+                resolutionPx: CGSize(width: 3024, height: 1964),
+                backingScaleFactor: 2,
+                cornerRadiusPx: 40,
+                notch: NotchGeometry(centerOffsetXPx: 0, widthPx: 200, heightPx: 32, cornerRadiusPx: 8),
+                edrHeadroom: 1.6,
+                maxFramesPerSecond: 120
+            )
+            report.lightMode = true
+            report.lowPowerMode = true
+            report.reduceMotion = false
+            let display = StatusFormatter.displayText(report)
+            t.expect(display.contains("3024×1964 @2x"), "resolution and scale are printed")
+            t.expect(display.contains("notch 200×32 px"), "notch pixels are printed")
+            t.expect(display.contains("XDR 1.60"), "EDR headroom is printed")
+            t.expect(display.contains("120 Hz"), "refresh rate is printed")
+            t.expect(display.contains("Light Mode"), "light mode is printed")
+            t.expect(display.contains("Low Power Mode"), "low power is printed")
+            t.expect(!display.contains("Reduce Motion"), "reduce motion is absent when off")
+
+            report.profile?.notch = NotchGeometry.none
+            report.profile?.edrHeadroom = 1.0
+            t.expect(StatusFormatter.displayText(report).contains("no notch"), "a notchless display says so")
+            t.expect(StatusFormatter.displayText(report).contains("SDR"), "an SDR display says so")
+
+            t.equal(HookHealth.intact.glyph, "✓", "intact glyph")
+            t.equal(HookHealth.drifted.glyph, "!", "drifted glyph")
+            t.equal(HookHealth.absent.glyph, "—", "absent glyph")
+            t.equal(
+                StatusFormatter.hooksText([
+                    StatusHooksEntry(agent: .claude, health: .intact),
+                    StatusHooksEntry(agent: .gemini, health: .drifted),
+                    StatusHooksEntry(agent: .cursor, health: .absent),
+                ]),
+                "claude ✓  gemini !  cursor —",
+                "hooks render as an aligned glyph row"
+            )
+
+            report.pendingRevisitCount = 2
+            report.revisitWatcherRunning = true
+            t.equal(StatusFormatter.revisitText(report), "2 pending · watcher running", "revisit summary")
+            report.pendingRevisitCount = 0
+            report.revisitWatcherRunning = false
+            t.equal(StatusFormatter.revisitText(report), "queue empty · watcher stopped", "empty queue summary")
+
+            report.awakeLeaseCount = 1
+            report.power = PowerSnapshot(onBattery: true, batteryPercent: 62)
+            t.equal(StatusFormatter.awakeText(report), "1 lease · battery 62%", "awake summary on battery")
+            report.awakeLeaseCount = 0
+            report.power = PowerSnapshot(onBattery: false, batteryPercent: 80)
+            t.equal(StatusFormatter.awakeText(report), "no leases · AC power 80%", "awake summary on AC")
+
+            t.expect(StatusFormatter.modeText(.calm).hasPrefix("calm"), "calm mode hint")
+            t.expect(StatusFormatter.modeText(.lively).hasPrefix("lively"), "lively mode hint")
+
+            let home = makeHome()
+            defer { cleanup(home) }
+            report.loginPlistPath = home.appendingPathComponent("Library/LaunchAgents/com.agent-lume.login.plist").path
+            report.otherBinaries = ["/opt/homebrew/bin/agent-lume"]
+            report.hooks = [StatusHooksEntry(agent: .claude, health: .intact)]
+            report.binaryPath = home.appendingPathComponent("bin/agent-lume").path
+            let rendered = StatusFormatter.render(report, homeDir: home)
+            t.expect(rendered.hasPrefix("agent-lume 1.5.0"), "rendered header")
+            t.expect(rendered.contains("~/bin/agent-lume"), "binary path is shortened")
+            t.expect(rendered.contains("another agent-lume at /opt/homebrew/bin/agent-lume"), "dual install notice")
+            t.expect(rendered.contains("installed (~/Library/LaunchAgents/com.agent-lume.login.plist)"), "login install path")
+            t.expect(rendered.contains("haptics"), "haptics row")
+
+            report.loginPlistPath = nil
+            t.expect(StatusFormatter.render(report, homeDir: home).contains("not installed"), "login absent row")
+        },
+
+        TestCase("configHapticsDefault") { t in
+            let defaultJSON = ConfigLoader.defaultConfigJSON()
+            t.expect(!defaultJSON.contains("haptics"), "the default config omits the nil haptics key")
+            let decoded = PulseConfig.defaultConfig
+            t.expect(decoded.resolvedHapticsEnabled, "haptics default on")
+
+            var optedOut = PulseConfig.defaultConfig
+            optedOut.haptics = false
+            t.expect(!optedOut.resolvedHapticsEnabled, "an explicit false opts out")
+
+            // Round-trips through JSON without disturbing other settings.
+            if let data = try? JSONEncoder().encode(optedOut),
+               let back = try? JSONDecoder().decode(PulseConfig.self, from: data) {
+                t.equal(back.haptics, false, "haptics survives encode/decode")
+            } else {
+                t.expect(false, "config with haptics did not round-trip")
+            }
         },
     ]
 }

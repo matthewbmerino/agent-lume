@@ -82,6 +82,14 @@ public final class ScreenEdgeGlowActuator {
         public var display: DisplayTarget
         /// When true, the aura stays gently breathing until SIGTERM/SIGINT (capped at 180s).
         public var hold: Bool
+        /// Preset name, used to pick the matching Force Touch cue.
+        public var agent: String
+        /// Semantic choreography, shared with the Metal path.
+        public var motionStyle: AuraMotionStyle
+        /// Resolved haptics preference; still subject to `AGENT_LUME_HAPTICS`.
+        public var hapticsEnabled: Bool
+        /// Optical surface: full-perimeter bezel or tight camera notch halo.
+        public var shape: AuraShape
 
         public init(
             colorHex: String,
@@ -89,7 +97,11 @@ public final class ScreenEdgeGlowActuator {
             durationMs: Int = Preset.defaultDurationMs,
             cornerRadius: CGFloat = 18,
             display: DisplayTarget = .all,
-            hold: Bool = false
+            hold: Bool = false,
+            agent: String = "custom",
+            motionStyle: AuraMotionStyle = .completion,
+            hapticsEnabled: Bool = true,
+            shape: AuraShape = AuraShape.defaultShape
         ) {
             self.colorHex = colorHex
             self.colors = (colors?.isEmpty == false) ? colors! : [colorHex]
@@ -97,6 +109,10 @@ public final class ScreenEdgeGlowActuator {
             self.cornerRadius = cornerRadius
             self.display = display
             self.hold = hold
+            self.agent = agent
+            self.motionStyle = motionStyle
+            self.hapticsEnabled = hapticsEnabled
+            self.shape = shape
         }
     }
 
@@ -149,16 +165,70 @@ public final class ScreenEdgeGlowActuator {
             return false
         }
 
+        // `.window` frames the agent's own window. When there is none (headless,
+        // minimized, another Space) it degrades to the pointer's display rather
+        // than silently doing nothing.
+        let windowFrame = options.display == .window ? WindowLocator.resolveTargetWindowFrame() : nil
+        var effective = options
+        effective.display = ScreenEdgeGlowActuator.fallbackDisplay(for: options.display, windowFrame: windowFrame)
+
+        // One Force Touch tick at glow onset, matching the visual cue.
+        if TrackpadHaptics.isEnabled(configEnabled: effective.hapticsEnabled) {
+            TrackpadHaptics.perform(TrackpadHaptics.cue(for: effective.agent), enabled: true)
+        }
+
         _ = NSApplication.shared
 
         // Metal path.
         // AGENT_LUME_FORCE_AURORA=1 exercises the CoreAnimation fallback on a
         // Metal-capable machine (QA for the VM/unsupported-GPU path).
         let forceFallback = ProcessInfo.processInfo.environment["AGENT_LUME_FORCE_AURORA"] == "1"
-        if !forceFallback, MetalBorderAura.render(palette: palette, options: options) {
+        if !forceFallback, MetalBorderAura.render(palette: palette, options: effective) {
             return true
         }
-        return renderAuroraFallback(palette: palette, options: options)
+        return renderAuroraFallback(palette: palette, options: effective, windowFrame: windowFrame)
+    }
+
+    /// `.window` degrades to `.cursor` when no ancestor window can be found.
+    public static func fallbackDisplay(for target: DisplayTarget, windowFrame: CGRect?) -> DisplayTarget {
+        (target == .window && windowFrame == nil) ? .cursor : target
+    }
+
+    /// Light Mode dims the CoreAnimation fallback slightly: additive ribbons can
+    /// blow out against a bright white document window.
+    public static func lightModeOpacityScale(lightMode: Bool) -> CGFloat {
+        lightMode ? 0.88 : 1.0
+    }
+
+    /// Opacity keyframe shape per motion style, so the fallback breathes the same
+    /// way the Metal shader does.
+    public static func envelopeShape(for style: AuraMotionStyle) -> (values: [Double], keyTimes: [Double]) {
+        switch style {
+        case .approval:
+            // Two soft peaks: the lub-dub of the approval cue.
+            return (
+                [0.0, 1.0, 0.72, 1.0, 0.80, 1.0, 0.0],
+                [0.0, 0.12, 0.24, 0.40, 0.58, 0.74, 1.0]
+            )
+        case .error:
+            // Fast rise, long heavy settle.
+            return (
+                [0.0, 1.0, 0.94, 1.0, 0.0],
+                [0.0, 0.11, 0.50, 0.72, 1.0]
+            )
+        case .completion, .greenlight:
+            return (
+                [0.0, 1.0, 0.86, 1.0, 0.0],
+                [0.0, 0.14, 0.48, 0.72, 1.0]
+            )
+        }
+    }
+
+    /// Number of segment curves a `CAKeyframeAnimation` envelope needs: exactly one
+    /// fewer than its value count. Kept pure so the fallback's timing array can be
+    /// asserted without drawing.
+    public static func envelopeSegmentCount(for style: AuraMotionStyle) -> Int {
+        max(envelopeShape(for: style).values.count - 1, 0)
     }
 
     /// Playback length shared by both render paths, so `--duration 300` is 300 ms
@@ -192,17 +262,44 @@ public final class ScreenEdgeGlowActuator {
         let hold: Bool
         let duration: Double
         let sharingType: NSWindow.SharingType
+        let motionStyle: AuraMotionStyle
+        let lightMode: Bool
+        let opacityScale: CGFloat
     }
 
     /// CoreAnimation fallback: three swirling conic gradient ribbons wrapped around
-    /// every screen bezel. Used when Metal is unavailable (VM, unsupported GPU).
-    private func renderAuroraFallback(palette: [RGB], options: Options) -> Bool {
+    /// the bezel. Used when Metal is unavailable (VM, unsupported GPU), and for the
+    /// window-locked halo, where it frames the window instead of the display.
+    private func renderAuroraFallback(palette: [RGB], options: Options, windowFrame: CGRect?) -> Bool {
         let spec = makeAuroraSpec(palette: palette, options: options)
 
         var windows: [NSWindow] = []
-        for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
-            if let window = makeAuroraWindow(screen: screen, spec: spec) {
+        if options.display == .window {
+            if let windowFrame,
+               let screen = NSScreen.screens.first(where: { $0.frame.intersects(windowFrame) }) ?? NSScreen.main,
+               let window = makeAuroraWindow(
+                frame: windowFrame,
+                scale: max(1.0, screen.backingScaleFactor),
+                radius: 12,
+                spec: spec
+               ) {
                 windows.append(window)
+            }
+        } else if options.shape == .pointer {
+            if let window = makePointerFallbackWindow(options: options, spec: spec) {
+                windows.append(window)
+            }
+        } else if options.shape == .notch {
+            for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
+                if let window = makeNotchOrBezelWindow(screen: screen, spec: spec) {
+                    windows.append(window)
+                }
+            }
+        } else {
+            for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
+                if let window = makeAuroraWindow(screen: screen, spec: spec) {
+                    windows.append(window)
+                }
             }
         }
 
@@ -225,6 +322,7 @@ public final class ScreenEdgeGlowActuator {
         let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
         let reduceMotion = OverlayEtiquette.liveReduceMotion()
         let lowPowerMode = OverlayEtiquette.liveLowPowerMode()
+        let lightMode = OverlayEtiquette.liveLightMode()
         let animate = ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: reduceMotion, lowPowerMode: lowPowerMode)
 
         // Build closed conic stop arrays (first color repeated at end for zero seam).
@@ -258,34 +356,32 @@ public final class ScreenEdgeGlowActuator {
             reduceMotion: reduceMotion,
             hold: options.hold,
             duration: duration,
-            sharingType: OverlayEtiquette.windowSharingType()
+            sharingType: OverlayEtiquette.windowSharingType(),
+            motionStyle: options.motionStyle,
+            lightMode: lightMode,
+            opacityScale: ScreenEdgeGlowActuator.lightModeOpacityScale(lightMode: lightMode)
         )
     }
 
     /// Full-screen click-through window with the ribbons already assembled. Nil when
     /// the screen is degenerate or has no backing layer.
     private func makeAuroraWindow(screen: NSScreen, spec: AuroraSpec) -> NSWindow? {
-        let frame = screen.frame
-        guard frame.width > 1, frame.height > 1 else { return nil }
-        let scale = max(1.0, screen.backingScaleFactor)
         let profile = DisplayProfile.from(screen: screen)
-
-        let window = NSWindow(
-            contentRect: frame,
-            styleMask: [.borderless],
-            backing: .buffered,
-            defer: false
+        let radius = CGFloat(profile.cornerRadiusPx) / profile.backingScaleFactor
+        return makeAuroraWindow(
+            frame: screen.frame,
+            scale: max(1.0, screen.backingScaleFactor),
+            radius: radius,
+            spec: spec
         )
-        window.isOpaque = false
-        window.backgroundColor = .clear
-        window.hasShadow = false
-        window.ignoresMouseEvents = true
-        window.level = .statusBar
-        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        window.isReleasedWhenClosed = false
-        window.alphaValue = 0
-        // Stay invisible in Zoom/Meet/recordings unless explicitly opted in.
-        window.sharingType = spec.sharingType
+    }
+
+    /// One bezel window at `frame`. `radius` is in points, so a window halo gets
+    /// the same soft 12 pt glass rounding the Metal path uses.
+    private func makeAuroraWindow(frame: CGRect, scale: CGFloat, radius: CGFloat, spec: AuroraSpec) -> NSWindow? {
+        guard frame.width > 1, frame.height > 1 else { return nil }
+
+        let window = makeOverlayWindow(frame: frame, spec: spec)
 
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
         content.wantsLayer = true
@@ -305,8 +401,6 @@ public final class ScreenEdgeGlowActuator {
         auroraRoot.opacity = 0
         rootLayer.addSublayer(auroraRoot)
 
-        // Physically appropriate glass radius for this display (drawable px -> points).
-        let radius = CGFloat(profile.cornerRadiusPx) / profile.backingScaleFactor
         addRibbons(to: auroraRoot, bounds: content.bounds, scale: scale, radius: radius, spec: spec)
         addOpacityEnvelope(to: auroraRoot, spec: spec)
 
@@ -316,7 +410,287 @@ public final class ScreenEdgeGlowActuator {
         return window
     }
 
+    /// Shared click-through overlay window configuration for both the full-screen
+    /// aurora and the tight notch halo.
+    private func makeOverlayWindow(frame: CGRect, spec: AuroraSpec) -> NSWindow {
+        let window = NSWindow(
+            contentRect: frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        // Stay invisible in Zoom/Meet/recordings unless explicitly opted in.
+        window.sharingType = spec.sharingType
+        return window
+    }
+
+    /// `--shape notch`: a tight halo hugging the camera housing, or the classic
+    /// full-screen aurora on a display that has no notch (clamshell / external).
+    private func makeNotchOrBezelWindow(screen: NSScreen, spec: AuroraSpec) -> NSWindow? {
+        let profile = DisplayProfile.from(screen: screen)
+        if let layout = NotchSurfaceLayout.resolve(screenFrame: screen.frame, profile: profile) {
+            return makeNotchWindow(layout: layout, spec: spec)
+        }
+        return makeAuroraWindow(screen: screen, spec: spec)
+    }
+
+    /// One tight `.statusBar` window at `layout.frame`: a soft blurred ribbon plus a
+    /// crisp inner rim, both following the left/bottom/right contour of the camera
+    /// cutout (the top edge stays open, flush with the display bezel). No conic spin:
+    /// the notch halo is a still, breathing stroke.
+    private func makeNotchWindow(layout: NotchSurfaceLayout, spec: AuroraSpec) -> NSWindow? {
+        let frame = layout.frame
+        guard frame.width > 1, frame.height > 1 else { return nil }
+        let scale = max(1.0, layout.profile.backingScaleFactor)
+
+        let window = makeOverlayWindow(frame: frame, spec: spec)
+
+        let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        content.wantsLayer = true
+        content.layerUsesCoreImageFilters = true
+        guard let root = content.layer else {
+            window.close()
+            return nil
+        }
+        root.backgroundColor = NSColor.clear.cgColor
+        root.masksToBounds = true
+        root.contentsScale = scale
+
+        let contourResult = NotchSurfaceLayout.contour(bounds: content.bounds, profile: layout.profile)
+        guard let contour = contourResult else {
+            window.close()
+            return nil
+        }
+        let holder = CALayer()
+        holder.frame = content.bounds
+        holder.contentsScale = scale
+        holder.opacity = 0
+        // Never paint over the camera housing: the fallback strokes are centred on
+        // the contour, so clip the holder to the window minus the black cutout.
+        holder.mask = makeHousingClip(bounds: content.bounds, housing: contour.housing, scale: scale)
+
+        // Soft 10 pt ribbon: a palette gradient clipped to the stroked contour, then
+        // blurred so the inner edge dissolves into the desktop.
+        let ribbonMask = CAShapeLayer()
+        ribbonMask.frame = content.bounds
+        ribbonMask.contentsScale = scale
+        ribbonMask.path = contour.outline
+        ribbonMask.fillColor = NSColor.clear.cgColor
+        ribbonMask.strokeColor = NSColor.white.cgColor
+        ribbonMask.lineWidth = 10
+        ribbonMask.lineJoin = .round
+        ribbonMask.lineCap = .round
+
+        let gradient = CAGradientLayer()
+        gradient.frame = content.bounds
+        gradient.contentsScale = scale
+        gradient.colors = spec.primaryCG
+        gradient.startPoint = CGPoint(x: 0, y: 1)
+        gradient.endPoint = CGPoint(x: 1, y: 0)
+        gradient.mask = ribbonMask
+
+        let blurred = CALayer()
+        blurred.frame = content.bounds
+        blurred.contentsScale = scale
+        if !spec.lowPowerMode, let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(5.0, forKey: kCIInputRadiusKey)
+            blurred.filters = [blur]
+        }
+        if !spec.lowPowerMode, let blend = CIFilter(name: "CIScreenBlendMode") {
+            blurred.compositingFilter = blend
+        }
+        blurred.addSublayer(gradient)
+        holder.addSublayer(blurred)
+
+        // Crisp 2.5 pt inner rim, exactly on the cutout contour.
+        let rim = CAShapeLayer()
+        rim.frame = content.bounds
+        rim.contentsScale = scale
+        rim.path = contour.outline
+        rim.fillColor = NSColor.clear.cgColor
+        rim.strokeColor = spec.specularCG.first ?? NSColor.white.cgColor
+        rim.lineWidth = 2.5
+        rim.lineJoin = .round
+        rim.lineCap = .round
+        rim.opacity = 0.9
+        holder.addSublayer(rim)
+
+        addOpacityEnvelope(to: holder, spec: spec)
+        root.addSublayer(holder)
+
+        window.contentView = content
+        window.alphaValue = 1
+        window.orderFrontRegardless()
+        return window
+    }
+
+    /// Even-odd clip: the whole window minus the black camera housing. Keeps the
+    /// centred fallback strokes from painting over the physical cutout.
+    private func makeHousingClip(bounds: CGRect, housing: CGRect, scale: CGFloat) -> CAShapeLayer {
+        let clip = CAShapeLayer()
+        clip.frame = bounds
+        clip.contentsScale = scale
+        let path = CGMutablePath()
+        path.addRect(bounds)
+        path.addRect(housing)
+        clip.path = path
+        clip.fillRule = .evenOdd
+        clip.fillColor = NSColor.white.cgColor
+        return clip
+    }
+
+    /// `--shape pointer`: a compact pool of light on the display under the cursor.
+    /// Resolves the same pure layout the Metal path uses, then draws a blurred
+    /// gradient ring plus a crisp specular hairline inside a tight `.statusBar`
+    /// window. Nil when no screen resolves, which falls back to no aura.
+    private func makePointerFallbackWindow(options: Options, spec: AuroraSpec) -> NSWindow? {
+        let pointer = NSEvent.mouseLocation
+        let screens = NSScreen.screens
+        guard let screen = screens.first(where: {
+            PointerSurfaceLayout.screenContains(pointer, screenFrame: $0.frame)
+        }) ?? NSScreen.main ?? screens.first else { return nil }
+        let profile = DisplayProfile.from(screen: screen)
+        guard let layout = PointerSurfaceLayout.resolve(
+            pointerPoint: pointer,
+            screenFrame: screen.frame,
+            profile: profile,
+            hold: options.hold
+        ) else { return nil }
+        return makePointerWindow(layout: layout, spec: spec)
+    }
+
+    /// One tight `.statusBar` window at `layout.frame`, centred on the pointer: a
+    /// 10 pt blurred gradient ribbon (`r = 22 pt`) with a 2.5 pt specular rim.
+    private func makePointerWindow(layout: PointerSurfaceLayout, spec: AuroraSpec) -> NSWindow? {
+        let frame = layout.frame
+        guard frame.width > 1, frame.height > 1 else { return nil }
+        let scale = max(1.0, layout.profile.backingScaleFactor)
+
+        let window = makeOverlayWindow(frame: frame, spec: spec)
+
+        let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        content.wantsLayer = true
+        content.layerUsesCoreImageFilters = true
+        guard let root = content.layer else {
+            window.close()
+            return nil
+        }
+        root.backgroundColor = NSColor.clear.cgColor
+        root.masksToBounds = true
+        root.contentsScale = scale
+
+        let holder = CALayer()
+        holder.frame = content.bounds
+        holder.contentsScale = scale
+        holder.opacity = 0
+
+        // The cursor sits off-centre whenever the window was edge-clamped, so the
+        // pool is centred on the same offset the Metal path consumes, and the
+        // completion scale-out breathes about the pool rather than the window.
+        let center = PointerSurfaceLayout.localPointerPoint(
+            shaderVector: layout.shaderVector,
+            scale: scale,
+            windowSize: frame.size
+        )
+        holder.anchorPoint = CGPoint(
+            x: center.x / max(frame.width, 1),
+            y: center.y / max(frame.height, 1)
+        )
+        holder.position = center
+
+        let radius = CGFloat(PointerSurfaceLayout.ringRadiusPt)
+        let circle = CGRect(
+            x: center.x - radius,
+            y: center.y - radius,
+            width: radius * 2,
+            height: radius * 2
+        )
+        let ringPath = CGPath(ellipseIn: circle, transform: nil)
+
+        let ribbonMask = CAShapeLayer()
+        ribbonMask.frame = content.bounds
+        ribbonMask.contentsScale = scale
+        ribbonMask.path = ringPath
+        ribbonMask.fillColor = NSColor.clear.cgColor
+        ribbonMask.strokeColor = NSColor.white.cgColor
+        ribbonMask.lineWidth = 9
+        ribbonMask.strokeStart = 0.0
+        ribbonMask.strokeEnd = 0.36
+        ribbonMask.lineJoin = .round
+        ribbonMask.lineCap = .round
+
+        let gradient = CAGradientLayer()
+        gradient.type = .conic
+        // The mask is positioned in the gradient's own coordinate space, so both
+        // layers must share the window bounds for the ring stroke to land.
+        gradient.frame = content.bounds
+        gradient.contentsScale = scale
+        gradient.colors = spec.primaryCG
+        gradient.startPoint = CGPoint(
+            x: center.x / max(frame.width, 1),
+            y: center.y / max(frame.height, 1)
+        )
+        gradient.endPoint = CGPoint(x: center.x / max(frame.width, 1), y: 1.0)
+        gradient.mask = ribbonMask
+
+        let blurred = CALayer()
+        blurred.frame = content.bounds
+        blurred.contentsScale = scale
+        if !spec.lowPowerMode, let blur = CIFilter(name: "CIGaussianBlur") {
+            blur.setValue(5.0, forKey: kCIInputRadiusKey)
+            blurred.filters = [blur]
+        }
+        blurred.addSublayer(gradient)
+        holder.addSublayer(blurred)
+
+        let rim = CAShapeLayer()
+        rim.frame = content.bounds
+        rim.contentsScale = scale
+        rim.path = ringPath
+        rim.fillColor = NSColor.clear.cgColor
+        rim.strokeColor = spec.specularCG.first ?? NSColor.white.cgColor
+        rim.lineWidth = 2.2
+        rim.strokeStart = 0.0
+        rim.strokeEnd = 0.28
+        rim.lineCap = .round
+        rim.opacity = 0.9
+        holder.addSublayer(rim)
+
+        addOpacityEnvelope(to: holder, spec: spec)
+        addPointerOrbit(to: holder, spec: spec)
+        root.addSublayer(holder)
+
+        window.contentView = content
+        window.alphaValue = 1
+        window.orderFrontRegardless()
+        return window
+    }
+
+    /// Gently orbits the open brushstroke arc around the pointer when motion is
+    /// allowed; Reduce Motion and Low Power Mode keep the arc calm in place.
+    private func addPointerOrbit(to holder: CALayer, spec: AuroraSpec) {
+        guard spec.animate else { return }
+        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
+        spin.fromValue = 0.0
+        spin.toValue = Double.pi * 2.0
+        spin.duration = spec.hold ? 6.0 : 3.2
+        spin.repeatCount = spec.repeats ? .infinity : 1
+        spin.timingFunction = CAMediaTimingFunction(name: .linear)
+        holder.add(spin, forKey: "pointer-orbit")
+    }
+
     private func addRibbons(to auroraRoot: CALayer, bounds: CGRect, scale: CGFloat, radius: CGFloat, spec: AuroraSpec) {
+        // Light Mode dials the additive ribbons back so they stay elegant on a
+        // bright white document window.
+        let gain = Float(spec.opacityScale)
         // Layer 1: Wide ambient aurora spill radiating softly inward from the bezel.
         let ambientLayer = makeFluidRibbonLayer(
             bounds: bounds,
@@ -326,7 +700,7 @@ public final class ScreenEdgeGlowActuator {
             inset: -10,
             cornerRadius: radius,
             blurRadius: spec.lowPowerMode ? 0 : 34,
-            baseOpacity: 0.86,
+            baseOpacity: 0.86 * gain,
             rotationFrom: 0,
             rotationTo: spec.animate ? .pi * 1.45 : 0,
             orbitRadius: 0,
@@ -348,7 +722,7 @@ public final class ScreenEdgeGlowActuator {
             inset: -3,
             cornerRadius: radius,
             blurRadius: spec.lowPowerMode ? 0 : 14,
-            baseOpacity: 0.92,
+            baseOpacity: 0.92 * gain,
             rotationFrom: 0.4,
             rotationTo: spec.animate ? 0.4 - .pi * 1.25 : 0.4,
             orbitRadius: spec.animate ? min(bounds.width, bounds.height) * 0.055 : 0,
@@ -367,7 +741,7 @@ public final class ScreenEdgeGlowActuator {
             inset: 0.5,
             cornerRadius: radius,
             blurRadius: spec.lowPowerMode ? 0 : 2.2,
-            baseOpacity: 0.96,
+            baseOpacity: 0.96 * gain,
             rotationFrom: -0.3,
             rotationTo: spec.animate ? -0.3 + .pi * 2.2 : -0.3,
             orbitRadius: 0,
@@ -396,10 +770,10 @@ public final class ScreenEdgeGlowActuator {
         if spec.hold {
             if spec.reduceMotion {
                 // Steady glow: no breathing keyframe when motion is reduced.
-                auroraRoot.opacity = 0.92
+                auroraRoot.opacity = 0.92 * Float(spec.opacityScale)
             } else {
                 let breathe = CAKeyframeAnimation(keyPath: "opacity")
-                breathe.values = [0.85, 1.0, 0.85]
+                breathe.values = [0.85, 1.0, 0.85].map { NSNumber(value: $0 * Double(spec.opacityScale)) }
                 breathe.keyTimes = [0.0, 0.5, 1.0]
                 breathe.duration = 2.4
                 breathe.repeatCount = .infinity
@@ -412,7 +786,7 @@ public final class ScreenEdgeGlowActuator {
         } else if spec.reduceMotion {
             // Gentle fade only: bloom in, hold still, dissolve out.
             let envelope = CAKeyframeAnimation(keyPath: "opacity")
-            envelope.values = [0.0, 1.0, 1.0, 0.0]
+            envelope.values = [0.0, 1.0, 1.0, 0.0].map { NSNumber(value: $0 * Double(spec.opacityScale)) }
             envelope.keyTimes = [0.0, 0.18, 0.72, 1.0]
             envelope.duration = spec.duration
             envelope.timingFunctions = [
@@ -424,16 +798,27 @@ public final class ScreenEdgeGlowActuator {
             envelope.isRemovedOnCompletion = false
             auroraRoot.add(envelope, forKey: "aurora-envelope")
         } else {
+            // Same shape the Metal shader plays for this cue: completion blooms
+            // once, approval double-beats, error rises fast and settles heavy.
+            let shape = ScreenEdgeGlowActuator.envelopeShape(for: spec.motionStyle)
             let envelope = CAKeyframeAnimation(keyPath: "opacity")
-            envelope.values = [0.0, 1.0, 0.86, 1.0, 0.0]
-            envelope.keyTimes = [0.0, 0.14, 0.48, 0.72, 1.0]
+            envelope.values = shape.values.map { $0 * Double(spec.opacityScale) }
+            envelope.keyTimes = shape.keyTimes.map { NSNumber(value: $0) }
             envelope.duration = spec.duration
-            envelope.timingFunctions = [
-                CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
-                CAMediaTimingFunction(name: .easeInEaseOut),
-                CAMediaTimingFunction(name: .easeInEaseOut),
-                CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
-            ]
+            var timing: [CAMediaTimingFunction] = []
+            // CAKeyframeAnimation takes exactly one curve per segment, i.e.
+            // `values.count - 1`: bloom in, flatten in the middle, dissolve out.
+            let segments = ScreenEdgeGlowActuator.envelopeSegmentCount(for: spec.motionStyle)
+            if segments > 0 {
+                timing.append(CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0))
+            }
+            for _ in 0..<max(segments - 2, 0) {
+                timing.append(CAMediaTimingFunction(name: .easeInEaseOut))
+            }
+            if segments > 1 {
+                timing.append(CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0))
+            }
+            envelope.timingFunctions = timing
             envelope.fillMode = .both
             envelope.isRemovedOnCompletion = false
             auroraRoot.add(envelope, forKey: "aurora-envelope")
