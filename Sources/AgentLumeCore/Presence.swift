@@ -266,14 +266,7 @@ public struct PendingQueue {
     /// the same instant cannot lose or resurrect each other's glow. Nil when the lock
     /// cannot be taken at all — callers fail closed rather than racing.
     private func lockQueue() -> FileLockHandle? {
-        guard let lock = FileLockHandle(url: directory.appendingPathComponent(PendingQueue.lockName)) else {
-            return nil
-        }
-        guard lock.lockBlocking() else {
-            lock.close()
-            return nil
-        }
-        return lock
+        FileLockHandle.blocking(directory.appendingPathComponent(PendingQueue.lockName))
     }
 
     private static func sorted(_ items: [PendingAura]) -> [PendingAura] {
@@ -298,88 +291,6 @@ public struct PendingQueue {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(items).write(to: fileURL, options: .atomic)
-    }
-}
-
-// MARK: - Ephemeral flock helper
-
-enum LockAttempt {
-    case acquired
-    case busy
-    case failed(Int32)
-}
-
-/// A non-blocking `flock` handle. Locks die with the file descriptor, so a crashed
-/// hook never leaves a stale lock behind (unlike pid files).
-final class FileLockHandle {
-    private var descriptor: Int32
-    private var locked = false
-
-    init?(url: URL, create: Bool = true) {
-        if create {
-            try? FileManager.default.createDirectory(
-                at: url.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-        }
-        let fd = create ? open(url.path, O_CREAT | O_RDWR, 0o644) : open(url.path, O_RDWR)
-        guard fd >= 0 else { return nil }
-        descriptor = fd
-    }
-
-    deinit {
-        close()
-    }
-
-    func attemptLock() -> LockAttempt {
-        guard descriptor >= 0 else { return .failed(EBADF) }
-        if locked { return .acquired }
-        if flock(descriptor, LOCK_EX | LOCK_NB) == 0 {
-            locked = true
-            return .acquired
-        }
-        let code = errno
-        return code == EWOULDBLOCK ? .busy : .failed(code)
-    }
-
-    /// Blocks until the lock is free. Only for short read-modify-write sections:
-    /// the kernel drops the lock if the holder dies.
-    @discardableResult
-    func lockBlocking() -> Bool {
-        guard descriptor >= 0 else { return false }
-        if locked { return true }
-        guard flock(descriptor, LOCK_EX) == 0 else { return false }
-        locked = true
-        return true
-    }
-
-    func unlock() {
-        guard locked, descriptor >= 0 else { return }
-        _ = flock(descriptor, LOCK_UN)
-        locked = false
-    }
-
-    func close() {
-        guard descriptor >= 0 else { return }
-        unlock()
-        _ = Darwin.close(descriptor)
-        descriptor = -1
-    }
-
-    /// True when some other process (or handle) currently holds the lock.
-    /// Read-only: a missing lock file means nobody is running.
-    static func isHeld(_ url: URL) -> Bool {
-        guard let handle = FileLockHandle(url: url, create: false) else { return false }
-        defer { handle.close() }
-        switch handle.attemptLock() {
-        case .busy:
-            return true
-        case .acquired:
-            handle.unlock()
-            return false
-        case .failed:
-            return false
-        }
     }
 }
 

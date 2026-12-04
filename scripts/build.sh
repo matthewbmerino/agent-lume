@@ -21,20 +21,22 @@ WORK="$DIST/.swiftc"
 BIN="$DIST/agent-lume"
 MODULE_DIR="$WORK"
 
-CORE_SOURCES=(
-  "$ROOT/Sources/AgentLumeCore/Config.swift"
-  "$ROOT/Sources/AgentLumeCore/DisplayGeometry.swift"
-  "$ROOT/Sources/AgentLumeCore/EdgeAura.swift"
-  "$ROOT/Sources/AgentLumeCore/MetalAura.swift"
-  "$ROOT/Sources/AgentLumeCore/HookPayload.swift"
-  "$ROOT/Sources/AgentLumeCore/Setup.swift"
-  "$ROOT/Sources/AgentLumeCore/Presence.swift"
-  "$ROOT/Sources/AgentLumeCore/Awake.swift"
-  "$ROOT/Sources/AgentLumeCore/AuraCoordinator.swift"
-  "$ROOT/Sources/AgentLumeCore/LoginAgent.swift"
-  "$ROOT/Sources/AgentLumeCore/Runner.swift"
-)
-APP_SOURCES=("$ROOT/Sources/agent-lume/main.swift")
+# Discovery, never a hardcoded list: a new source file (or a new subdirectory
+# such as Sources/AgentLumeCore/Setup/) is picked up with no script edit.
+# `while read` + `find | sort` is Bash 3.2 safe — macOS ships /bin/bash 3.2,
+# which has no mapfile/readarray.
+CORE_SOURCES=()
+while IFS= read -r file; do CORE_SOURCES+=("$file"); done \
+  < <(find "$ROOT/Sources/AgentLumeCore" -name '*.swift' -type f | LC_ALL=C sort)
+
+APP_SOURCES=()
+while IFS= read -r file; do APP_SOURCES+=("$file"); done \
+  < <(find "$ROOT/Sources/agent-lume" -name '*.swift' -type f | LC_ALL=C sort)
+
+if [[ ${#CORE_SOURCES[@]} -eq 0 || ${#APP_SOURCES[@]} -eq 0 ]]; then
+  echo "no sources found under Sources/; nothing to build" >&2
+  exit 1
+fi
 
 FRAMEWORKS=(
   -framework AppKit
@@ -58,6 +60,12 @@ case "${1:-}" in
 esac
 
 mkdir -p "$DIST" "$MODULE_DIR"
+
+# A fresh full build starts from clean logs: a verify-build.log left behind by
+# an earlier `scripts/test.sh` run must never be counted as a build warning.
+if [[ "$MODE" == "full" ]]; then
+  rm -f "$WORK/core.log" "$WORK/app.log" "$WORK/swiftpm.log"
+fi
 
 # Emits AgentLumeCore.swiftmodule + libAgentLumeCore.a so the CLI and the
 # test runner can link the library directly.
@@ -105,9 +113,10 @@ else
   TOOLCHAIN="swiftc"
 fi
 
-# Surface any compiler warnings; the suite is expected to build clean.
+# Surface any compiler warnings from this build's own logs. The test runner
+# owns verify-build.log, so it is deliberately not scanned here.
 WARNINGS=0
-for log in "$WORK"/*.log; do
+for log in "$WORK/core.log" "$WORK/app.log" "$WORK/swiftpm.log"; do
   [[ -f "$log" ]] || continue
   count=$(grep -c 'warning:' "$log" 2>/dev/null || true)
   count=${count:-0}

@@ -179,15 +179,53 @@ public final class ScreenEdgeGlowActuator {
         !reduceMotion && !lowPowerMode
     }
 
+    /// Palette and timing state shared by every screen in one fallback pass.
+    private struct AuroraSpec {
+        let primaryCG: [CGColor]
+        let secondaryCG: [CGColor]
+        let specularCG: [CGColor]
+        let ribbonDuration: Double
+        let repeats: Bool
+        let animate: Bool
+        let lowPowerMode: Bool
+        let reduceMotion: Bool
+        let hold: Bool
+        let duration: Double
+        let sharingType: NSWindow.SharingType
+    }
+
     /// CoreAnimation fallback: three swirling conic gradient ribbons wrapped around
     /// every screen bezel. Used when Metal is unavailable (VM, unsupported GPU).
     private func renderAuroraFallback(palette: [RGB], options: Options) -> Bool {
+        let spec = makeAuroraSpec(palette: palette, options: options)
+
+        var windows: [NSWindow] = []
+        for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
+            if let window = makeAuroraWindow(screen: screen, spec: spec) {
+                windows.append(window)
+            }
+        }
+
+        guard !windows.isEmpty else { return false }
+
+        let maxDuration = options.hold ? 180.0 : (spec.duration + 0.08)
+        let deadline = Date().addingTimeInterval(maxDuration)
+        while Date() < deadline && !CancelFlag.shared.isCancelled {
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
+        }
+
+        // Always dissolve rather than snap: 140 ms on preemption (Metal parity),
+        // 280 ms after a hold.
+        fadeOut(windows, duration: ScreenEdgeGlowActuator.fadeSeconds(hold: options.hold))
+        closeWindows(windows)
+        return true
+    }
+
+    private func makeAuroraSpec(palette: [RGB], options: Options) -> AuroraSpec {
         let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
         let reduceMotion = OverlayEtiquette.liveReduceMotion()
         let lowPowerMode = OverlayEtiquette.liveLowPowerMode()
         let animate = ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: reduceMotion, lowPowerMode: lowPowerMode)
-        let sharingType = OverlayEtiquette.windowSharingType()
-        var windows: [NSWindow] = []
 
         // Build closed conic stop arrays (first color repeated at end for zero seam).
         let primaryCG = closedCGColors(palette)
@@ -208,200 +246,219 @@ public final class ScreenEdgeGlowActuator {
         // A hold lives up to 180 s: its ribbons keep travelling the whole time
         // instead of freezing after one playback-length rotation.
         let ribbonDuration = options.hold ? 24.0 : duration
-        let repeats = options.hold
 
-        for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
-            let frame = screen.frame
-            guard frame.width > 1, frame.height > 1 else { continue }
-            let scale = max(1.0, screen.backingScaleFactor)
-            let profile = DisplayProfile.from(screen: screen)
+        return AuroraSpec(
+            primaryCG: primaryCG,
+            secondaryCG: secondaryCG,
+            specularCG: specularCG,
+            ribbonDuration: ribbonDuration,
+            repeats: options.hold,
+            animate: animate,
+            lowPowerMode: lowPowerMode,
+            reduceMotion: reduceMotion,
+            hold: options.hold,
+            duration: duration,
+            sharingType: OverlayEtiquette.windowSharingType()
+        )
+    }
 
-            let window = NSWindow(
-                contentRect: frame,
-                styleMask: [.borderless],
-                backing: .buffered,
-                defer: false
-            )
-            window.isOpaque = false
-            window.backgroundColor = .clear
-            window.hasShadow = false
-            window.ignoresMouseEvents = true
-            window.level = .statusBar
-            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-            window.isReleasedWhenClosed = false
-            window.alphaValue = 0
-            // Stay invisible in Zoom/Meet/recordings unless explicitly opted in.
-            window.sharingType = sharingType
+    /// Full-screen click-through window with the ribbons already assembled. Nil when
+    /// the screen is degenerate or has no backing layer.
+    private func makeAuroraWindow(screen: NSScreen, spec: AuroraSpec) -> NSWindow? {
+        let frame = screen.frame
+        guard frame.width > 1, frame.height > 1 else { return nil }
+        let scale = max(1.0, screen.backingScaleFactor)
+        let profile = DisplayProfile.from(screen: screen)
 
-            let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
-            content.wantsLayer = true
-            content.layerUsesCoreImageFilters = true
+        let window = NSWindow(
+            contentRect: frame,
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = false
+        window.ignoresMouseEvents = true
+        window.level = .statusBar
+        window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        window.isReleasedWhenClosed = false
+        window.alphaValue = 0
+        // Stay invisible in Zoom/Meet/recordings unless explicitly opted in.
+        window.sharingType = spec.sharingType
 
-            guard let rootLayer = content.layer else {
-                window.close()
-                continue
-            }
-            rootLayer.backgroundColor = NSColor.clear.cgColor
-            rootLayer.masksToBounds = true
-            rootLayer.contentsScale = scale
+        let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+        content.wantsLayer = true
+        content.layerUsesCoreImageFilters = true
 
-            let auroraRoot = CALayer()
-            auroraRoot.frame = content.bounds
-            auroraRoot.contentsScale = scale
-            auroraRoot.opacity = 0
-            rootLayer.addSublayer(auroraRoot)
+        guard let rootLayer = content.layer else {
+            window.close()
+            return nil
+        }
+        rootLayer.backgroundColor = NSColor.clear.cgColor
+        rootLayer.masksToBounds = true
+        rootLayer.contentsScale = scale
 
-            // Physically appropriate glass radius for this display (drawable px -> points).
-            let radius = CGFloat(profile.cornerRadiusPx) / profile.backingScaleFactor
+        let auroraRoot = CALayer()
+        auroraRoot.frame = content.bounds
+        auroraRoot.contentsScale = scale
+        auroraRoot.opacity = 0
+        rootLayer.addSublayer(auroraRoot)
 
-            // Layer 1: Wide ambient aurora spill radiating softly inward from the bezel.
-            let ambientLayer = makeFluidRibbonLayer(
-                bounds: content.bounds,
-                scale: scale,
-                colors: primaryCG,
-                lineWidth: 46,
-                inset: -10,
-                cornerRadius: radius,
-                blurRadius: lowPowerMode ? 0 : 34,
-                baseOpacity: 0.86,
-                rotationFrom: 0,
-                rotationTo: animate ? .pi * 1.45 : 0,
-                orbitRadius: 0,
-                duration: ribbonDuration,
-                repeats: repeats,
-                useScreenBlend: !lowPowerMode
-            )
-            if animate {
-                let swell = CAKeyframeAnimation(keyPath: "transform.scale")
-                swell.values = [1.022, 0.996, 1.007, 0.998, 1.024]
-                swell.keyTimes = [0.0, 0.18, 0.52, 0.76, 1.0]
-                swell.duration = ribbonDuration
-                swell.repeatCount = repeats ? .infinity : 1
-                swell.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                swell.isRemovedOnCompletion = false
-                swell.fillMode = .both
-                ambientLayer.add(swell, forKey: "aurora-swell")
-            }
-            auroraRoot.addSublayer(ambientLayer)
+        // Physically appropriate glass radius for this display (drawable px -> points).
+        let radius = CGFloat(profile.cornerRadiusPx) / profile.backingScaleFactor
+        addRibbons(to: auroraRoot, bounds: content.bounds, scale: scale, radius: radius, spec: spec)
+        addOpacityEnvelope(to: auroraRoot, spec: spec)
 
-            // Layer 2: Counter-swirling, orbiting liquid mid-ribbon that pools & flows organically.
-            let liquidLayer = makeFluidRibbonLayer(
-                bounds: content.bounds,
-                scale: scale,
-                colors: secondaryCG,
-                lineWidth: 20,
-                inset: -3,
-                cornerRadius: radius,
-                blurRadius: lowPowerMode ? 0 : 14,
-                baseOpacity: 0.92,
-                rotationFrom: 0.4,
-                rotationTo: animate ? 0.4 - .pi * 1.25 : 0.4,
-                orbitRadius: animate ? min(frame.width, frame.height) * 0.055 : 0,
-                duration: ribbonDuration,
-                repeats: repeats,
-                useScreenBlend: !lowPowerMode
-            )
-            auroraRoot.addSublayer(liquidLayer)
+        window.contentView = content
+        window.alphaValue = 1
+        window.orderFrontRegardless()
+        return window
+    }
 
-            // Layer 3: Sleek Apple specular hairline gliding swiftly around the bezel.
-            let rimLayer = makeFluidRibbonLayer(
-                bounds: content.bounds,
-                scale: scale,
-                colors: specularCG,
-                lineWidth: 4.5,
-                inset: 0.5,
-                cornerRadius: radius,
-                blurRadius: lowPowerMode ? 0 : 2.2,
-                baseOpacity: 0.96,
-                rotationFrom: -0.3,
-                rotationTo: animate ? -0.3 + .pi * 2.2 : -0.3,
-                orbitRadius: 0,
-                duration: ribbonDuration,
-                repeats: repeats,
-                useScreenBlend: !lowPowerMode
-            )
-            auroraRoot.addSublayer(rimLayer)
+    private func addRibbons(to auroraRoot: CALayer, bounds: CGRect, scale: CGFloat, radius: CGFloat, spec: AuroraSpec) {
+        // Layer 1: Wide ambient aurora spill radiating softly inward from the bezel.
+        let ambientLayer = makeFluidRibbonLayer(
+            bounds: bounds,
+            scale: scale,
+            colors: spec.primaryCG,
+            lineWidth: 46,
+            inset: -10,
+            cornerRadius: radius,
+            blurRadius: spec.lowPowerMode ? 0 : 34,
+            baseOpacity: 0.86,
+            rotationFrom: 0,
+            rotationTo: spec.animate ? .pi * 1.45 : 0,
+            orbitRadius: 0,
+            duration: spec.ribbonDuration,
+            repeats: spec.repeats,
+            useScreenBlend: !spec.lowPowerMode
+        )
+        if spec.animate {
+            addSwell(to: ambientLayer, duration: spec.ribbonDuration, repeats: spec.repeats)
+        }
+        auroraRoot.addSublayer(ambientLayer)
 
-            // Master Apple-curve opacity envelope: fast silky bloom, breathing hold, soft dissolve.
-            if options.hold {
-                if reduceMotion {
-                    // Steady glow: no breathing keyframe when motion is reduced.
-                    auroraRoot.opacity = 0.92
-                } else {
-                    let breathe = CAKeyframeAnimation(keyPath: "opacity")
-                    breathe.values = [0.85, 1.0, 0.85]
-                    breathe.keyTimes = [0.0, 0.5, 1.0]
-                    breathe.duration = 2.4
-                    breathe.repeatCount = .infinity
-                    breathe.timingFunctions = [
-                        CAMediaTimingFunction(name: .easeInEaseOut),
-                        CAMediaTimingFunction(name: .easeInEaseOut),
-                    ]
-                    auroraRoot.add(breathe, forKey: "aurora-envelope")
-                }
-            } else if reduceMotion {
-                // Gentle fade only: bloom in, hold still, dissolve out.
-                let envelope = CAKeyframeAnimation(keyPath: "opacity")
-                envelope.values = [0.0, 1.0, 1.0, 0.0]
-                envelope.keyTimes = [0.0, 0.18, 0.72, 1.0]
-                envelope.duration = duration
-                envelope.timingFunctions = [
-                    CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
-                    CAMediaTimingFunction(name: .easeInEaseOut),
-                    CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
-                ]
-                envelope.fillMode = .both
-                envelope.isRemovedOnCompletion = false
-                auroraRoot.add(envelope, forKey: "aurora-envelope")
+        // Layer 2: Counter-swirling, orbiting liquid mid-ribbon that pools & flows organically.
+        let liquidLayer = makeFluidRibbonLayer(
+            bounds: bounds,
+            scale: scale,
+            colors: spec.secondaryCG,
+            lineWidth: 20,
+            inset: -3,
+            cornerRadius: radius,
+            blurRadius: spec.lowPowerMode ? 0 : 14,
+            baseOpacity: 0.92,
+            rotationFrom: 0.4,
+            rotationTo: spec.animate ? 0.4 - .pi * 1.25 : 0.4,
+            orbitRadius: spec.animate ? min(bounds.width, bounds.height) * 0.055 : 0,
+            duration: spec.ribbonDuration,
+            repeats: spec.repeats,
+            useScreenBlend: !spec.lowPowerMode
+        )
+        auroraRoot.addSublayer(liquidLayer)
+
+        // Layer 3: Sleek Apple specular hairline gliding swiftly around the bezel.
+        let rimLayer = makeFluidRibbonLayer(
+            bounds: bounds,
+            scale: scale,
+            colors: spec.specularCG,
+            lineWidth: 4.5,
+            inset: 0.5,
+            cornerRadius: radius,
+            blurRadius: spec.lowPowerMode ? 0 : 2.2,
+            baseOpacity: 0.96,
+            rotationFrom: -0.3,
+            rotationTo: spec.animate ? -0.3 + .pi * 2.2 : -0.3,
+            orbitRadius: 0,
+            duration: spec.ribbonDuration,
+            repeats: spec.repeats,
+            useScreenBlend: !spec.lowPowerMode
+        )
+        auroraRoot.addSublayer(rimLayer)
+    }
+
+    /// Slow breathing scale on the ambient spill, so the spill never sits still.
+    private func addSwell(to layer: CALayer, duration: Double, repeats: Bool) {
+        let swell = CAKeyframeAnimation(keyPath: "transform.scale")
+        swell.values = [1.022, 0.996, 1.007, 0.998, 1.024]
+        swell.keyTimes = [0.0, 0.18, 0.52, 0.76, 1.0]
+        swell.duration = duration
+        swell.repeatCount = repeats ? .infinity : 1
+        swell.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        swell.isRemovedOnCompletion = false
+        swell.fillMode = .both
+        layer.add(swell, forKey: "aurora-swell")
+    }
+
+    /// Master Apple-curve opacity envelope: fast silky bloom, breathing hold, soft dissolve.
+    private func addOpacityEnvelope(to auroraRoot: CALayer, spec: AuroraSpec) {
+        if spec.hold {
+            if spec.reduceMotion {
+                // Steady glow: no breathing keyframe when motion is reduced.
+                auroraRoot.opacity = 0.92
             } else {
-                let envelope = CAKeyframeAnimation(keyPath: "opacity")
-                envelope.values = [0.0, 1.0, 0.86, 1.0, 0.0]
-                envelope.keyTimes = [0.0, 0.14, 0.48, 0.72, 1.0]
-                envelope.duration = duration
-                envelope.timingFunctions = [
-                    CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
+                let breathe = CAKeyframeAnimation(keyPath: "opacity")
+                breathe.values = [0.85, 1.0, 0.85]
+                breathe.keyTimes = [0.0, 0.5, 1.0]
+                breathe.duration = 2.4
+                breathe.repeatCount = .infinity
+                breathe.timingFunctions = [
                     CAMediaTimingFunction(name: .easeInEaseOut),
                     CAMediaTimingFunction(name: .easeInEaseOut),
-                    CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
                 ]
-                envelope.fillMode = .both
-                envelope.isRemovedOnCompletion = false
-                auroraRoot.add(envelope, forKey: "aurora-envelope")
+                auroraRoot.add(breathe, forKey: "aurora-envelope")
             }
-
-            window.contentView = content
-            window.alphaValue = 1
-            window.orderFrontRegardless()
-            windows.append(window)
+        } else if spec.reduceMotion {
+            // Gentle fade only: bloom in, hold still, dissolve out.
+            let envelope = CAKeyframeAnimation(keyPath: "opacity")
+            envelope.values = [0.0, 1.0, 1.0, 0.0]
+            envelope.keyTimes = [0.0, 0.18, 0.72, 1.0]
+            envelope.duration = spec.duration
+            envelope.timingFunctions = [
+                CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
+                CAMediaTimingFunction(name: .easeInEaseOut),
+                CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
+            ]
+            envelope.fillMode = .both
+            envelope.isRemovedOnCompletion = false
+            auroraRoot.add(envelope, forKey: "aurora-envelope")
+        } else {
+            let envelope = CAKeyframeAnimation(keyPath: "opacity")
+            envelope.values = [0.0, 1.0, 0.86, 1.0, 0.0]
+            envelope.keyTimes = [0.0, 0.14, 0.48, 0.72, 1.0]
+            envelope.duration = spec.duration
+            envelope.timingFunctions = [
+                CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0),
+                CAMediaTimingFunction(name: .easeInEaseOut),
+                CAMediaTimingFunction(name: .easeInEaseOut),
+                CAMediaTimingFunction(controlPoints: 0.4, 0.0, 0.2, 1.0),
+            ]
+            envelope.fillMode = .both
+            envelope.isRemovedOnCompletion = false
+            auroraRoot.add(envelope, forKey: "aurora-envelope")
         }
+    }
 
-        guard !windows.isEmpty else { return false }
-
-        let maxDuration = options.hold ? 180.0 : (duration + 0.08)
-        let deadline = Date().addingTimeInterval(maxDuration)
-        while Date() < deadline && !CancelFlag.shared.isCancelled {
-            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
-        }
-
-        // Always dissolve rather than snap: 140 ms on preemption (Metal parity),
-        // 280 ms after a hold.
-        let fadeDuration = ScreenEdgeGlowActuator.fadeSeconds(hold: options.hold)
+    /// Dissolve rather than snap: the caller picks 140 ms (preemption) or 280 ms (hold).
+    private func fadeOut(_ windows: [NSWindow], duration: Double) {
         let fadeStart = Date()
         while true {
             let elapsed = Date().timeIntervalSince(fadeStart)
-            let alpha = max(0.0, 1.0 - elapsed / fadeDuration)
+            let alpha = max(0.0, 1.0 - elapsed / duration)
             for window in windows { window.alphaValue = alpha }
-            if elapsed >= fadeDuration { break }
+            if elapsed >= duration { break }
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
         }
+    }
 
+    private func closeWindows(_ windows: [NSWindow]) {
         for window in windows {
             window.alphaValue = 0
             window.orderOut(nil)
             window.contentView = nil
             window.close()
         }
-        return true
     }
 
     private func closedCGColors(_ palette: [RGB]) -> [CGColor] {
@@ -447,7 +504,33 @@ public final class ScreenEdgeGlowActuator {
         maskedHolder.frame = bounds
         maskedHolder.contentsScale = scale
         maskedHolder.masksToBounds = false
+        maskedHolder.mask = makeRibbonMask(
+            bounds: bounds,
+            scale: scale,
+            lineWidth: lineWidth,
+            inset: inset,
+            cornerRadius: cornerRadius
+        )
 
+        let conic = makeConicGradient(colors: colors, bounds: bounds, scale: scale, orbitRadius: orbitRadius)
+        addSpin(to: conic, from: rotationFrom, to: rotationTo, duration: duration, repeats: repeats)
+        if orbitRadius > 1 {
+            addOrbit(to: conic, radius: orbitRadius, duration: duration, repeats: repeats)
+        }
+
+        maskedHolder.addSublayer(conic)
+        blurContainer.addSublayer(maskedHolder)
+        return blurContainer
+    }
+
+    /// Rounded-rect ring that clips the gradient to a bezel-shaped stroke.
+    private func makeRibbonMask(
+        bounds: CGRect,
+        scale: CGFloat,
+        lineWidth: CGFloat,
+        inset: CGFloat,
+        cornerRadius: CGFloat
+    ) -> CAShapeLayer {
         let maskShape = CAShapeLayer()
         maskShape.frame = bounds
         maskShape.contentsScale = scale
@@ -462,9 +545,16 @@ public final class ScreenEdgeGlowActuator {
         maskShape.strokeColor = NSColor.white.cgColor
         maskShape.lineWidth = lineWidth
         maskShape.lineJoin = .round
-        maskedHolder.mask = maskShape
+        return maskShape
+    }
 
-        // Oversized square conic gradient so rotation + orbit never clip the screen corners.
+    /// Oversized square conic gradient so rotation + orbit never clip the screen corners.
+    private func makeConicGradient(
+        colors: [CGColor],
+        bounds: CGRect,
+        scale: CGFloat,
+        orbitRadius: CGFloat
+    ) -> CAGradientLayer {
         let diagonal = ceil(hypot(bounds.width, bounds.height) * 1.35) + orbitRadius * 2
         let center = CGPoint(x: bounds.midX, y: bounds.midY)
 
@@ -477,36 +567,47 @@ public final class ScreenEdgeGlowActuator {
         conic.position = center
         conic.contentsScale = scale
         conic.drawsAsynchronously = true
+        return conic
+    }
 
+    private func addSpin(
+        to conic: CAGradientLayer,
+        from: CGFloat,
+        to: CGFloat,
+        duration: CFTimeInterval,
+        repeats: Bool
+    ) {
         let spin = CABasicAnimation(keyPath: "transform.rotation.z")
-        spin.fromValue = rotationFrom
-        spin.toValue = rotationTo
+        spin.fromValue = from
+        spin.toValue = to
         spin.duration = duration
         spin.repeatCount = repeats ? .infinity : 1
         spin.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
         spin.fillMode = .both
         spin.isRemovedOnCompletion = false
         conic.add(spin, forKey: "aurora-spin")
+    }
 
-        if orbitRadius > 1 {
-            let orbit = CAKeyframeAnimation(keyPath: "position")
-            orbit.values = [
-                NSValue(point: CGPoint(x: center.x + orbitRadius, y: center.y)),
-                NSValue(point: CGPoint(x: center.x, y: center.y + orbitRadius * 0.75)),
-                NSValue(point: CGPoint(x: center.x - orbitRadius, y: center.y - orbitRadius * 0.35)),
-                NSValue(point: CGPoint(x: center.x + orbitRadius * 0.5, y: center.y - orbitRadius * 0.75)),
-                NSValue(point: CGPoint(x: center.x + orbitRadius, y: center.y)),
-            ]
-            orbit.duration = duration
-            orbit.repeatCount = repeats ? .infinity : 1
-            orbit.calculationMode = .cubicPaced
-            orbit.fillMode = .both
-            orbit.isRemovedOnCompletion = false
-            conic.add(orbit, forKey: "aurora-orbit")
-        }
-
-        maskedHolder.addSublayer(conic)
-        blurContainer.addSublayer(maskedHolder)
-        return blurContainer
+    private func addOrbit(
+        to conic: CAGradientLayer,
+        radius: CGFloat,
+        duration: CFTimeInterval,
+        repeats: Bool
+    ) {
+        let center = conic.position
+        let orbit = CAKeyframeAnimation(keyPath: "position")
+        orbit.values = [
+            NSValue(point: CGPoint(x: center.x + radius, y: center.y)),
+            NSValue(point: CGPoint(x: center.x, y: center.y + radius * 0.75)),
+            NSValue(point: CGPoint(x: center.x - radius, y: center.y - radius * 0.35)),
+            NSValue(point: CGPoint(x: center.x + radius * 0.5, y: center.y - radius * 0.75)),
+            NSValue(point: CGPoint(x: center.x + radius, y: center.y)),
+        ]
+        orbit.duration = duration
+        orbit.repeatCount = repeats ? .infinity : 1
+        orbit.calculationMode = .cubicPaced
+        orbit.fillMode = .both
+        orbit.isRemovedOnCompletion = false
+        conic.add(orbit, forKey: "aurora-orbit")
     }
 }

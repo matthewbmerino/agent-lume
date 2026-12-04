@@ -82,10 +82,7 @@ public struct AuraCoordinator {
     }
 
     public static func defaultIsAlive(_ pid: Int32) -> Bool {
-        guard pid > 1 else { return false }
-        if kill(pid, 0) == 0 { return true }
-        // EPERM means the process exists but belongs to another user.
-        return errno == EPERM
+        ProcessIdentity.isAlive(pid)
     }
 
     public static func defaultSignalTerminate(_ pid: Int32) {
@@ -96,17 +93,7 @@ public struct AuraCoordinator {
     /// Short process name (`p_comm`) through the public `sysctl` interface.
     /// Returns nil when the pid is gone or unreadable.
     static func commandName(of pid: Int32) -> String? {
-        guard pid > 1 else { return nil }
-        var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
-        var info = kinfo_proc()
-        var size = MemoryLayout<kinfo_proc>.stride
-        guard sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0) == 0, size > 0 else {
-            return nil
-        }
-        return withUnsafeBytes(of: info.kp_proc.p_comm) { raw in
-            let bytes = raw.prefix { $0 != 0 }
-            return String(decoding: bytes, as: UTF8.self)
-        }
+        ProcessIdentity.commandName(of: pid)
     }
 
     /// Acquires screen ownership for this process.
@@ -128,7 +115,7 @@ public struct AuraCoordinator {
         // Fail closed: without the lock the probe + write is not atomic, and two
         // hooks could both believe they won. Dropping one glow beats stacking two
         // full-screen overlays.
-        guard let lock = FileLockHandle(url: lockURL), lock.lockBlocking() else {
+        guard let lock = FileLockHandle.blocking(lockURL) else {
             PulseLog.warn("aura: could not take \(AuraCoordinator.lockName); yielding")
             return .yielded
         }
@@ -162,7 +149,7 @@ public struct AuraCoordinator {
     /// Releases `active.json` ONLY if the stored `pid == myPID`, so a process that
     /// was preempted never deletes the newer owner's lease.
     public func release(myPID: Int32 = getpid()) {
-        guard let lock = FileLockHandle(url: lockURL), lock.lockBlocking() else { return }
+        guard let lock = FileLockHandle.blocking(lockURL) else { return }
         defer { lock.close() }
 
         guard let stored = storedLease(), stored.pid == myPID else { return }
@@ -182,7 +169,7 @@ public struct AuraCoordinator {
         if dryRun { return true }
 
         // Re-read under the lock: a fresh aura may have claimed in the meantime.
-        guard let lock = FileLockHandle(url: lockURL), lock.lockBlocking() else { return false }
+        guard let lock = FileLockHandle.blocking(lockURL) else { return false }
         defer { lock.close() }
 
         let confirmed: Bool

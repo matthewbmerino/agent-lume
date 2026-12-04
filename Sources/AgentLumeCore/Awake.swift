@@ -206,14 +206,7 @@ public struct AwakeLeaseStore {
     /// `awake.lock`: the holder keeps that one for its whole lifetime. Nil when the
     /// lock cannot be taken at all — callers fail closed instead of racing.
     private func lockStore() -> FileLockHandle? {
-        guard let lock = FileLockHandle(url: directory.appendingPathComponent(AwakeLeaseStore.lockName)) else {
-            return nil
-        }
-        guard lock.lockBlocking() else {
-            lock.close()
-            return nil
-        }
-        return lock
+        FileLockHandle.blocking(directory.appendingPathComponent(AwakeLeaseStore.lockName))
     }
 
     private func load() -> [AwakeLease] {
@@ -319,16 +312,12 @@ public struct AwakeController {
 
     /// True when `path` is an agent-lume executable of any capitalisation.
     public static func isOurProcessPath(_ path: String) -> Bool {
-        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
-        return name == SetupCommand.binaryName
+        ProcessIdentity.isOurExecutable(path: path)
     }
 
     /// Absolute path of a running process, used to confirm a pid is still our holder.
     static func processPath(pid: pid_t) -> String? {
-        var buffer = [UInt8](repeating: 0, count: 4096) // PROC_PIDPATHINFO_MAXSIZE
-        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
-        guard length > 0 else { return nil }
-        return String(bytes: buffer[0..<Int(length)], encoding: .utf8)
+        ProcessIdentity.processPath(pid: pid)
     }
 
     /// Runs a child while holding the assertion. The child is never killed: when the

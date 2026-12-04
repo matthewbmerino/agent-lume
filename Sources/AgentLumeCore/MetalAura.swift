@@ -186,7 +186,6 @@ enum MetalBorderAura {
         // the `atan2` branch cut at ±pi (middle of the left edge) is C∞ seamless.
         float wave1 = sin(theta * 3.0 - t * 1.85 + sin(theta * 2.0 + t * 1.05) * 1.0);
         float wave2 = cos(theta * 4.0 + t * 2.35 - normDist * 22.0);
-        float wave3 = sin(theta * 6.0 - t * 3.20 + wave1 * 1.4);
 
         // Ribbon thickness, caustic filaments, bright rim and palette phase.
         float liquidWidth;
@@ -201,7 +200,6 @@ enum MetalBorderAura {
             breathe = 1.0;
             wave1 = 0.0;
             wave2 = 0.0;
-            wave3 = 0.0;
             liquidWidth = 0.036 * mix(1.0, 0.65, notchProximity) * (0.72 + 0.28 * envIn);
             colorPhase = (theta / 6.2831853) + normDist * 0.45;
             causticPattern = 0.22;
@@ -249,13 +247,107 @@ enum MetalBorderAura {
 
     // MARK: - Render
 
+    /// Everything a pass resolves once and the surface factory, the loop and the
+    /// hot-plug rebuild all share, plus the lazily compiled EDR pipeline.
+    private final class RenderEnvironment {
+        let device: MTLDevice
+        let queue: MTLCommandQueue
+        let vertexFunction: MTLFunction
+        let fragmentFunction: MTLFunction
+        let sdrPipeline: MTLRenderPipelineState
+        let sharingType: NSWindow.SharingType
+        let reduceMotion: Bool
+        let lowPowerMode: Bool
+        let colorCount: Int32
+        /// Compiled only for EDR-capable hardware, and only when needed, so a
+        /// display hot-plugged mid-`--hold` can pull it in. Reused on every rebuild.
+        var edrPipeline: MTLRenderPipelineState?
+
+        init(
+            device: MTLDevice,
+            queue: MTLCommandQueue,
+            vertexFunction: MTLFunction,
+            fragmentFunction: MTLFunction,
+            sdrPipeline: MTLRenderPipelineState,
+            sharingType: NSWindow.SharingType,
+            reduceMotion: Bool,
+            lowPowerMode: Bool,
+            colorCount: Int32
+        ) {
+            self.device = device
+            self.queue = queue
+            self.vertexFunction = vertexFunction
+            self.fragmentFunction = fragmentFunction
+            self.sdrPipeline = sdrPipeline
+            self.sharingType = sharingType
+            self.reduceMotion = reduceMotion
+            self.lowPowerMode = lowPowerMode
+            self.colorCount = colorCount
+        }
+    }
+
     static func render(palette: [RGB], options: ScreenEdgeGlowActuator.Options) -> Bool {
         guard !palette.isEmpty else { return false }
+        guard let environment = makeEnvironment(palette: palette, options: options) else { return false }
+
+        let selected = DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display)
+            .filter { $0.frame.width > 1 && $0.frame.height > 1 }
+
+        guard !selected.isEmpty else {
+            PulseLog.warn("metal: no drawable screens; falling back to aurora")
+            return false
+        }
+
+        let buildItems: () -> [RenderItem] = {
+            buildSurfaces(environment, display: options.display)
+        }
+
+        let items = buildItems()
+
+        guard !items.isEmpty else {
+            PulseLog.warn("metal: no drawable screens; falling back to aurora")
+            return false
+        }
+
+        let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
+        let loop = RenderLoop(
+            items: items,
+            queue: environment.queue,
+            startTime: CACurrentMediaTime(),
+            loopDuration: options.hold ? 180.0 : (duration + 0.04),
+            shaderDuration: options.hold ? -1.0 : Float(duration),
+            fadeOutOnCancel: options.hold,
+            reduceMotion: environment.reduceMotion,
+            lowPowerMode: environment.lowPowerMode,
+            colorCount: environment.colorCount,
+            palette: blendedPalette(paddedPalette(palette), approvedPalette()),
+            rebuildItems: options.hold ? buildItems : nil
+        )
+
+        // A display hot-plug during a long `--hold` must rebuild surfaces without
+        // touching hold state. The observer is removed on the way out, always.
+        let screenObserver = observeScreenChanges(loop: loop, enabled: options.hold)
+        defer {
+            if let screenObserver {
+                NotificationCenter.default.removeObserver(screenObserver)
+            }
+        }
+
+        drive(loop, maxFramesPerSecond: items.map { $0.maxFramesPerSecond }.max() ?? 60)
+        return true
+    }
+
+    /// Device, shader library and SDR pipeline, resolved once. Any failure logs and
+    /// returns nil so the caller falls back to the CoreAnimation aurora border.
+    private static func makeEnvironment(
+        palette: [RGB],
+        options: ScreenEdgeGlowActuator.Options
+    ) -> RenderEnvironment? {
         guard let device = MTLCreateSystemDefaultDevice(),
               let queue = device.makeCommandQueue(),
               !NSScreen.screens.isEmpty else {
             PulseLog.warn("metal: no Metal device or display; falling back to aurora")
-            return false
+            return nil
         }
 
         let library: MTLLibrary
@@ -263,13 +355,13 @@ enum MetalBorderAura {
             library = try device.makeLibrary(source: causticShaderSource, options: nil)
         } catch {
             PulseLog.warn("metal: shader compile failed (\(error.localizedDescription)); falling back to aurora")
-            return false
+            return nil
         }
 
         guard let vert = library.makeFunction(name: "causticVertex"),
               let frag = library.makeFunction(name: "causticFragment") else {
             PulseLog.warn("metal: shader functions missing; falling back to aurora")
-            return false
+            return nil
         }
 
         let sdrPipeline: MTLRenderPipelineState
@@ -281,102 +373,109 @@ enum MetalBorderAura {
             sdrPipeline = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
             PulseLog.warn("metal: pipeline creation failed (\(error.localizedDescription)); falling back to aurora")
-            return false
+            return nil
         }
 
-        let selected = DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display)
+        return RenderEnvironment(
+            device: device,
+            queue: queue,
+            vertexFunction: vert,
+            fragmentFunction: frag,
+            sdrPipeline: sdrPipeline,
+            sharingType: OverlayEtiquette.windowSharingType(),
+            reduceMotion: OverlayEtiquette.liveReduceMotion(),
+            lowPowerMode: OverlayEtiquette.liveLowPowerMode(),
+            colorCount: Int32(min(palette.count, 8))
+        )
+    }
+
+    /// Resolves the screens and builds one overlay surface per display. Called once
+    /// up front and again after a mid-`--hold` display change.
+    private static func buildSurfaces(
+        _ environment: RenderEnvironment,
+        display: DisplayTarget
+    ) -> [RenderItem] {
+        let screens = DisplayTarget.selectScreens(from: NSScreen.screens, target: display)
             .filter { $0.frame.width > 1 && $0.frame.height > 1 }
+        let profiles = screens.map { ($0, DisplayProfile.from(screen: $0)) }
 
-        guard !selected.isEmpty else {
-            PulseLog.warn("metal: no drawable screens; falling back to aurora")
-            return false
+        ensureEDRPipeline(environment, needsEDR: profiles.contains { $0.1.usesEDR })
+
+        return profiles.map { makeRenderItem(environment, screen: $0.0, profile: $0.1) }
+    }
+
+    private static func ensureEDRPipeline(_ environment: RenderEnvironment, needsEDR: Bool) {
+        guard environment.edrPipeline == nil, needsEDR else { return }
+        do {
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = environment.vertexFunction
+            desc.fragmentFunction = environment.fragmentFunction
+            desc.colorAttachments[0].pixelFormat = .rgba16Float
+            environment.edrPipeline = try environment.device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            PulseLog.warn("metal: EDR pipeline unavailable (\(error.localizedDescription)); staying SDR")
+            environment.edrPipeline = nil
         }
+    }
 
-        let reduceMotion = OverlayEtiquette.liveReduceMotion()
-        let lowPowerMode = OverlayEtiquette.liveLowPowerMode()
-        let sharingType = OverlayEtiquette.windowSharingType()
-        let colorCount = Int32(min(palette.count, 8))
+    /// One full-screen click-through `CAMetalLayer` pinned to this display's pixel
+    /// grid, corner radius and refresh ceiling.
+    private static func makeRenderItem(
+        _ environment: RenderEnvironment,
+        screen: NSScreen,
+        profile: DisplayProfile
+    ) -> RenderItem {
+        let frame = screen.frame
+        let useEDR = profile.usesEDR && environment.edrPipeline != nil
+        let pipeline = useEDR ? (environment.edrPipeline ?? environment.sdrPipeline) : environment.sdrPipeline
 
-        // Float16 EDR pipeline is only ever compiled for EDR-capable hardware.
-        // It is compiled lazily so a display hot-plugged mid-`--hold` can pull it
-        // in, and reused on every rebuild.
-        var edrPipeline: MTLRenderPipelineState?
-
-        /// Resolves screens and builds one overlay surface per display. Called
-        /// once up front and again after a mid-`--hold` display change.
-        let buildItems: () -> [RenderItem] = {
-            let screens = DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display)
-                .filter { $0.frame.width > 1 && $0.frame.height > 1 }
-            let profiles = screens.map { ($0, DisplayProfile.from(screen: $0)) }
-
-            if edrPipeline == nil, profiles.contains(where: { $0.1.usesEDR }) {
-                do {
-                    let desc = MTLRenderPipelineDescriptor()
-                    desc.vertexFunction = vert
-                    desc.fragmentFunction = frag
-                    desc.colorAttachments[0].pixelFormat = .rgba16Float
-                    edrPipeline = try device.makeRenderPipelineState(descriptor: desc)
-                } catch {
-                    PulseLog.warn("metal: EDR pipeline unavailable (\(error.localizedDescription)); staying SDR")
-                    edrPipeline = nil
-                }
-            }
-
-            var built: [RenderItem] = []
-            for (screen, profile) in profiles {
-                let frame = screen.frame
-                let useEDR = profile.usesEDR && edrPipeline != nil
-                let pipeline = useEDR ? (edrPipeline ?? sdrPipeline) : sdrPipeline
-
-                let window = makeOverlayWindow(frame: frame, sharingType: sharingType)
-                let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
-                let metalLayer = CAMetalLayer()
-                metalLayer.device = device
-                metalLayer.pixelFormat = useEDR ? .rgba16Float : .bgra8Unorm
-                metalLayer.wantsExtendedDynamicRangeContent = useEDR
-                if useEDR {
-                    metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
-                }
-                metalLayer.displaySyncEnabled = true
-                metalLayer.presentsWithTransaction = false
-                metalLayer.framebufferOnly = true
-                metalLayer.isOpaque = false
-                metalLayer.backgroundColor = NSColor.clear.cgColor
-                metalLayer.contentsScale = profile.backingScaleFactor
-                metalLayer.frame = view.bounds
-                metalLayer.drawableSize = profile.resolutionPx
-
-                view.wantsLayer = true
-                view.layer = metalLayer
-                window.contentView = view
-                window.orderFrontRegardless()
-
-                built.append(RenderItem(
-                    window: window,
-                    layer: metalLayer,
-                    pipeline: pipeline,
-                    cornerRadiusPx: profile.cornerRadiusPx,
-                    notchVector: profile.notch.uniformVector,
-                    edrHeadroom: useEDR ? profile.edrHeadroom : 1.0,
-                    colorCount: colorCount,
-                    maxFramesPerSecond: lowPowerMode ? min(profile.maxFramesPerSecond, 60) : profile.maxFramesPerSecond
-                ))
-            }
-            return built
+        let window = makeOverlayWindow(frame: frame, sharingType: environment.sharingType)
+        let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
+        let metalLayer = CAMetalLayer()
+        metalLayer.device = environment.device
+        metalLayer.pixelFormat = useEDR ? .rgba16Float : .bgra8Unorm
+        metalLayer.wantsExtendedDynamicRangeContent = useEDR
+        if useEDR {
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
         }
+        metalLayer.displaySyncEnabled = true
+        metalLayer.presentsWithTransaction = false
+        metalLayer.framebufferOnly = true
+        metalLayer.isOpaque = false
+        metalLayer.backgroundColor = NSColor.clear.cgColor
+        metalLayer.contentsScale = profile.backingScaleFactor
+        metalLayer.frame = view.bounds
+        metalLayer.drawableSize = profile.resolutionPx
 
-        let items = buildItems()
+        view.wantsLayer = true
+        view.layer = metalLayer
+        window.contentView = view
+        window.orderFrontRegardless()
 
-        guard !items.isEmpty else {
-            PulseLog.warn("metal: no drawable screens; falling back to aurora")
-            return false
-        }
+        return RenderItem(
+            window: window,
+            layer: metalLayer,
+            pipeline: pipeline,
+            cornerRadiusPx: profile.cornerRadiusPx,
+            notchVector: profile.notch.uniformVector,
+            edrHeadroom: useEDR ? profile.edrHeadroom : 1.0,
+            colorCount: environment.colorCount,
+            maxFramesPerSecond: environment.lowPowerMode
+                ? min(profile.maxFramesPerSecond, 60)
+                : profile.maxFramesPerSecond
+        )
+    }
 
-        let padded = (0..<8).map { idx -> SIMD4<Float> in
+    /// The palette repeated to fill the shader's eight `float4` slots.
+    private static func paddedPalette(_ palette: [RGB]) -> [SIMD4<Float>] {
+        (0..<8).map { idx -> SIMD4<Float> in
             let rgb = palette[idx % palette.count]
             return SIMD4<Float>(Float(rgb.r), Float(rgb.g), Float(rgb.b), 1.0)
         }
-        // Bright, luminous "greenlight" palette used when a `--hold` aura receives SIGUSR1 (approved).
+    }
+
+    /// Bright, luminous "greenlight" palette used when a `--hold` aura receives SIGUSR1 (approved).
+    private static func approvedPalette() -> [SIMD4<Float>] {
         let approvedHexes = [
             "#30D158", // Apple vibrant greenlight
             "#86EFAC", // bright sunlit mint
@@ -387,53 +486,41 @@ enum MetalBorderAura {
             "#34E865", // bright go-green
             "#DCFCE7", // soft white-green highlight
         ]
-        let approvedPadded = (0..<8).map { idx -> SIMD4<Float> in
+        return (0..<8).map { idx -> SIMD4<Float> in
             let rgb = RGB(hex: approvedHexes[idx % approvedHexes.count]) ?? RGB(r: 0.13, g: 0.77, b: 0.37)
             return SIMD4<Float>(Float(rgb.r), Float(rgb.g), Float(rgb.b), 1.0)
         }
+    }
 
-        let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
-        let loopDuration: TimeInterval = options.hold ? 180.0 : (duration + 0.04)
-        let maxFPS = items.map { $0.maxFramesPerSecond }.max() ?? 60
-
-        let loop = RenderLoop(
-            items: items,
-            queue: queue,
-            startTime: CACurrentMediaTime(),
-            loopDuration: loopDuration,
-            shaderDuration: options.hold ? -1.0 : Float(duration),
-            fadeOutOnCancel: options.hold,
-            reduceMotion: reduceMotion,
-            lowPowerMode: lowPowerMode,
-            colorCount: colorCount,
-            palette: { mix in
-                let mixT = max(Float(0), min(Float(1), mix))
-                guard mixT > 0 else { return padded }
-                return (0..<8).map { idx in
-                    padded[idx] + (approvedPadded[idx] - padded[idx]) * mixT
-                }
-            },
-            rebuildItems: options.hold ? buildItems : nil
-        )
-
-        // A display hot-plug during a long `--hold` must rebuild surfaces without
-        // touching hold state. The observer is removed on the way out, always.
-        var screenObserver: NSObjectProtocol?
-        if options.hold {
-            screenObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didChangeScreenParametersNotification,
-                object: nil,
-                queue: .main
-            ) { [weak loop] _ in
-                loop?.markNeedsRebuild()
+    /// Palette sampler handed to the loop: crimson at `mix == 0`, greenlight at 1.
+    private static func blendedPalette(
+        _ padded: [SIMD4<Float>],
+        _ approved: [SIMD4<Float>]
+    ) -> (Float) -> [SIMD4<Float>] {
+        { mix in
+            let mixT = max(Float(0), min(Float(1), mix))
+            guard mixT > 0 else { return padded }
+            return (0..<8).map { idx in
+                padded[idx] + (approved[idx] - padded[idx]) * mixT
             }
         }
-        defer {
-            if let screenObserver {
-                NotificationCenter.default.removeObserver(screenObserver)
-            }
-        }
+    }
 
+    /// Rebuilds surfaces when the display set changes, `--hold` only.
+    private static func observeScreenChanges(loop: RenderLoop, enabled: Bool) -> NSObjectProtocol? {
+        guard enabled else { return nil }
+        return NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak loop] _ in
+            loop?.markNeedsRebuild()
+        }
+    }
+
+    /// Runs the loop to completion on the current thread, then tears down whatever
+    /// surfaces are live at that moment.
+    private static func drive(_ loop: RenderLoop, maxFramesPerSecond: Int) {
         if #available(macOS 14.0, *) {
             loop.begin()
             while !loop.isFinished {
@@ -441,13 +528,12 @@ enum MetalBorderAura {
             }
         } else {
             // macOS 13: paced run loop at the fastest attached display's ceiling.
-            loop.runLegacy(maxFramesPerSecond: maxFPS)
+            loop.runLegacy(maxFramesPerSecond: maxFramesPerSecond)
         }
         loop.stop()
         // Always tear down the *current* surfaces: a hot-plug rebuild replaced
         // `loop.items`, so an initial local array would close stale windows.
         loop.closeAllWindows()
-        return true
     }
 
     // MARK: - Frame pacing
