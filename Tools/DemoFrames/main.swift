@@ -1,10 +1,9 @@
-// DemoFrames — renders the agent-lume aura offscreen so the README can show
-// every preset without recording a desktop. The shader is read from
-// Sources/AgentLumeCore/MetalAura.swift at runtime, so the demo cannot drift
-// from the shipped effect.
+// DemoFrames — renders the agent-lume aura offscreen so the README and site can
+// showcase every preset and v1.5.0 shape (bezel, notch, window, pointer, Light
+// Mode, Touch ID greenlight) directly from the shipped Metal shader.
 //
 // Build:  swiftc -O Tools/DemoFrames/main.swift -framework Metal -framework CoreGraphics -framework ImageIO -o /tmp/demo-frames
-// Run:    /tmp/demo-frames --repo . --out assets/frames
+// Run:    /tmp/demo-frames --repo . --presets presets.json --out assets/frames
 
 import Foundation
 import Metal
@@ -20,6 +19,13 @@ struct DemoPreset: Decodable {
     let subtitle: String
     let colors: [String]
     let duration: Double
+    let shape: String?        // "bezel" (default), "notch", "pointer", "window"
+    let lightMode: Bool?      // default false
+    let motionStyle: Int32?   // optional explicit override
+    let greenlight: Bool?     // true -> approval morphing into SIGUSR1 emerald wave
+    let renderWidth: Int?     // optional override for tight notch / window surfaces
+    let renderHeight: Int?    // optional override for tight notch / window surfaces
+    let scale: Float?         // backing scale for notch / pointer modes
 }
 
 // Matches CausticUniforms in MetalAura.swift: 192 bytes, 16-byte aligned
@@ -47,11 +53,9 @@ struct Uniforms {
     var c7: SIMD4<Float>
 }
 
-/// The shader's `motionStyle` integer per demo preset: approval and error keep
-/// their own choreography, everything else blooms from the notch.
-func motionStyle(for slug: String) -> Int32 {
+func defaultMotionStyle(for slug: String) -> Int32 {
     switch slug {
-    case "approval": return 1
+    case "approval", "greenlight": return 1
     case "error": return 2
     default: return 0
     }
@@ -72,6 +76,27 @@ func parseHex(_ raw: String) -> SIMD4<Float> {
         Float(value & 0xFF) / 255,
         1
     )
+}
+
+func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+    let t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 1e-4)))
+    return t * t * (3.0 - 2.0 * t)
+}
+
+/// Exact matching greenlight palette from MetalAura.swift.
+let approvedHexes = [
+    "#30D158", "#86EFAC", "#4ADE80", "#BBF7D0",
+    "#5AF57A", "#A7F3B8", "#34E865", "#DCFCE7",
+]
+
+/// Graceful S-glide for the pointer demo in Y-up pixels relative to screen center.
+/// Shared by `Tools/make_assets.py` so the composited macOS cursor arrow lands
+/// at the exact same pixel every frame.
+func demoPointerOffsetPx(time: Double, duration: Double) -> SIMD2<Float> {
+    let p = max(0.0, min(1.0, time / max(duration, 0.1)))
+    let x = Float(-220.0 + 440.0 * p)
+    let y = Float(sin(p * Double.pi * 2.0) * 80.0)
+    return SIMD2<Float>(x, y)
 }
 
 // MARK: - Arguments
@@ -173,18 +198,19 @@ do {
     fail("pipeline creation failed: \(error)")
 }
 
-let textureDescriptor = MTLTextureDescriptor.texture2DDescriptor(
-    pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false
-)
-textureDescriptor.usage = [.renderTarget, .shaderRead]
-textureDescriptor.storageMode = .shared
-guard let texture = device.makeTexture(descriptor: textureDescriptor) else { fail("no texture") }
-
-let bytesPerRow = width * 4
-var pixelBuffer = [UInt8](repeating: 0, count: bytesPerRow * height)
 let colorSpace = CGColorSpaceCreateDeviceRGB()
 let bitmapInfo = CGBitmapInfo(rawValue:
     CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
+
+func makeTexture(w: Int, h: Int) -> MTLTexture {
+    let desc = MTLTextureDescriptor.texture2DDescriptor(
+        pixelFormat: .bgra8Unorm, width: w, height: h, mipmapped: false
+    )
+    desc.usage = [.renderTarget, .shaderRead]
+    desc.storageMode = .shared
+    guard let tex = device.makeTexture(descriptor: desc) else { fail("no texture \(w)x\(h)") }
+    return tex
+}
 
 func writePNG(_ image: CGImage, to url: URL) {
     guard let destination = CGImageDestinationCreateWithURL(
@@ -196,11 +222,13 @@ func writePNG(_ image: CGImage, to url: URL) {
 
 // MARK: - Render
 
-print("demo-frames: \(width)x\(height) @ \(fps)fps, uniform stride \(MemoryLayout<Uniforms>.stride)")
+print("demo-frames: default \(width)x\(height) @ \(fps)fps, uniform stride \(MemoryLayout<Uniforms>.stride)")
 if MemoryLayout<Uniforms>.stride != 192 { fail("uniform layout drift") }
 
+let approvedPadded = approvedHexes.map(parseHex)
 let fileManager = FileManager.default
 let root = URL(fileURLWithPath: outPath, isDirectory: true)
+var textureCache: [String: MTLTexture] = [:]
 
 for preset in presets {
     if let only, only != preset.slug { continue }
@@ -208,12 +236,67 @@ for preset in presets {
     let dir = root.appendingPathComponent(preset.slug, isDirectory: true)
     try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
 
+    let shape = preset.shape ?? "bezel"
+    let texW = preset.renderWidth ?? width
+    let texH = preset.renderHeight ?? height
+    let cacheKey = "\(texW)x\(texH)"
+    let texture = textureCache[cacheKey] ?? {
+        let t = makeTexture(w: texW, h: texH)
+        textureCache[cacheKey] = t
+        return t
+    }()
+
+    let bytesPerRow = texW * 4
+    var pixelBuffer = [UInt8](repeating: 0, count: bytesPerRow * texH)
+
     let palette = preset.colors.map(parseHex)
-    let padded = (0..<8).map { palette[$0 % palette.count] }
+    let basePadded = (0..<8).map { palette[$0 % palette.count] }
     let frames = stills ? 1 : Int((preset.duration * Double(fps)).rounded())
+    let isLight: Int32 = (preset.lightMode == true) ? 1 : 0
+    let isGreenlight = preset.greenlight == true
+    let greenTrigger = 0.95
 
     for frame in 0..<frames {
-        let time = stills ? Float(preset.duration * 0.5) : Float(Double(frame) / Double(fps))
+        let timeDouble = stills ? (preset.duration * 0.48) : (Double(frame) / Double(fps))
+        let time = Float(timeDouble)
+
+        var notchVec = SIMD4<Float>(0, notchWidth, notchHeight, notchRadius)
+        var notchScaleVal: Float = 0
+        var cRadius = cornerRadius
+        var styleVal = preset.motionStyle ?? defaultMotionStyle(for: preset.slug)
+        var greenTime: Float = -1.0
+        var colors = basePadded
+        var shaderDuration = Float(preset.duration)
+
+        if shape == "notch" {
+            notchScaleVal = preset.scale ?? 1.5
+            notchVec = SIMD4<Float>(0, notchWidth, notchHeight, notchRadius)
+            cRadius = notchRadius
+        } else if shape == "window" {
+            notchScaleVal = 0
+            notchVec = SIMD4<Float>(0, 0, 0, 0)
+            cRadius = 18.0
+        } else if shape == "pointer" {
+            let ptrScale = preset.scale ?? 1.85
+            notchScaleVal = -ptrScale
+            let live = demoPointerOffsetPx(time: timeDouble, duration: preset.duration)
+            let trail = demoPointerOffsetPx(time: max(0.0, timeDouble - 0.085), duration: preset.duration)
+            notchVec = SIMD4<Float>(live.x, live.y, trail.x, trail.y)
+            cRadius = 0
+        }
+
+        if isGreenlight {
+            shaderDuration = Float(preset.duration)
+            if timeDouble >= greenTrigger {
+                let gElapsed = timeDouble - greenTrigger
+                greenTime = Float(gElapsed)
+                styleVal = 3
+                let mixT = Float(smoothstep(0.0, 0.18, gElapsed))
+                colors = (0..<8).map { idx in
+                    basePadded[idx] + (approvedPadded[idx] - basePadded[idx]) * mixT
+                }
+            }
+        }
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
@@ -227,23 +310,20 @@ for preset in presets {
         }
 
         var uniforms = Uniforms(
-            resolution: SIMD2<Float>(Float(width), Float(height)),
+            resolution: SIMD2<Float>(Float(texW), Float(texH)),
             time: time,
-            duration: Float(preset.duration),
+            duration: shaderDuration,
             colorCount: Int32(min(palette.count, 8)),
             reduceMotion: 0,
-            // Demo frames stay SDR for PNG/MP4 compositing; optional notch matches MacBook Pro.
             edrHeadroom: 1.0,
-            cornerRadius: cornerRadius,
-            notchRect: SIMD4<Float>(0, notchWidth, notchHeight, notchRadius),
-            motionStyle: motionStyle(for: preset.slug),
-            lightMode: 0,
-            // -1 disables the Touch ID greenlight morph; demo frames only ever
-            // show the entry choreography.
-            greenlightTime: -1.0,
-            notchScale: 0,
-            c0: padded[0], c1: padded[1], c2: padded[2], c3: padded[3],
-            c4: padded[4], c5: padded[5], c6: padded[6], c7: padded[7]
+            cornerRadius: cRadius,
+            notchRect: notchVec,
+            motionStyle: styleVal,
+            lightMode: isLight,
+            greenlightTime: greenTime,
+            notchScale: notchScaleVal,
+            c0: colors[0], c1: colors[1], c2: colors[2], c3: colors[3],
+            c4: colors[4], c5: colors[5], c6: colors[6], c7: colors[7]
         )
 
         encoder.setRenderPipelineState(pipeline)
@@ -256,14 +336,14 @@ for preset in presets {
         texture.getBytes(
             &pixelBuffer,
             bytesPerRow: bytesPerRow,
-            from: MTLRegionMake2D(0, 0, width, height),
+            from: MTLRegionMake2D(0, 0, texW, texH),
             mipmapLevel: 0
         )
 
         let data = Data(pixelBuffer)
         guard let provider = CGDataProvider(data: data as CFData),
               let image = CGImage(
-                width: width, height: height,
+                width: texW, height: texH,
                 bitsPerComponent: 8, bitsPerPixel: 32,
                 bytesPerRow: bytesPerRow,
                 space: colorSpace, bitmapInfo: bitmapInfo,
@@ -275,7 +355,7 @@ for preset in presets {
         writePNG(image, to: file)
     }
 
-    print("  \(preset.slug): \(frames) frames")
+    print("  \(preset.slug) (\(shape)): \(frames) frames @ \(texW)x\(texH)")
 }
 
 print("done")

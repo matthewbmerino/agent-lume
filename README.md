@@ -6,10 +6,12 @@ Native Swift. No dependencies, no network, no telemetry. Built for macOS: curves
 
 ![Seven presets: Antigravity / Gemini CLI, Claude Code, Codex, Grok Build, Hermes, Approval needed, Error state](assets/presets.png)
 
-<details>
-<summary>Watch 16-second demo</summary>
+![Four v1.5.0 optical modes: Camera-notch halo, Window-locked halo, Pointer ribbon, and Light Mode optics](assets/shapes.png)
 
-![agent-lume live aura demo across all seven presets](assets/demo.gif)
+<details>
+<summary>Watch 25-second demo</summary>
+
+![agent-lume live aura demo across all presets and v1.5.0 shapes](assets/demo.gif)
 
 [Download full-resolution MP4](assets/demo.mp4)
 
