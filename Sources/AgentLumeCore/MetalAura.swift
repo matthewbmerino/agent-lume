@@ -12,6 +12,10 @@ import simd
 public enum MetalAuraLayout {
     /// 176 bytes: a 48-byte prologue followed by eight `float4` palette slots.
     public static let uniformsStride: Int = MemoryLayout<CausticUniforms>.stride
+
+    /// The Metal Shading Language source for the caustic bezel shader (exposed
+    /// for regression tests verifying perimeter continuity and uniform layout).
+    public static var causticShaderSource: String { MetalBorderAura.causticShaderSource }
 }
 
 struct CausticUniforms {
@@ -54,7 +58,7 @@ enum MetalBorderAura {
 
     // MARK: - Shader
 
-    private static let causticShaderSource = """
+    static let causticShaderSource = """
     #include <metal_stdlib>
     using namespace metal;
 
@@ -154,8 +158,8 @@ enum MetalBorderAura {
         float edgeDist = max(0.0, -dScreen);
         float normDist = edgeDist / minDim;
 
-        // Early out for the clear center of the screen.
-        if (normDist > 0.16) {
+        // Early out for the clear center of the screen (well past visible falloff even on XDR).
+        if (normDist > 0.22) {
             return float4(0.0);
         }
 
@@ -178,8 +182,9 @@ enum MetalBorderAura {
             breathe = 0.89 + 0.11 * sin(progress * 6.2831853 * 1.25);
         }
 
-        // Wave along the bezel.
-        float wave1 = sin(theta * 2.5 - t * 1.85 + sin(theta * 2.0 + t * 1.05) * 1.0);
+        // Wave along the bezel. Every `theta` multiplier MUST be an integer so
+        // the `atan2` branch cut at ±pi (middle of the left edge) is C∞ seamless.
+        float wave1 = sin(theta * 3.0 - t * 1.85 + sin(theta * 2.0 + t * 1.05) * 1.0);
         float wave2 = cos(theta * 4.0 + t * 2.35 - normDist * 22.0);
         float wave3 = sin(theta * 6.0 - t * 3.20 + wave1 * 1.4);
 
@@ -204,9 +209,9 @@ enum MetalBorderAura {
         } else {
             liquidWidth = (0.033 + 0.014 * (0.5 + 0.5 * wave1) + 0.006 * wave2) * (0.58 + 0.42 * envIn);
             liquidWidth *= mix(1.0, 0.65, notchProximity);
-            causticPattern = pow(0.5 + 0.5 * sin(theta * 5.5 + t * 2.6 + wave1 * 1.8 - normDist * 44.0), 4.0);
-            caustic2 = pow(0.5 + 0.5 * cos(theta * 8.5 - t * 3.5 + wave2 * 1.5 + normDist * 34.0), 5.0);
-            colorPhase = (theta / 6.2831853) + t * 0.22 + wave1 * 0.075 + normDist * 1.25;
+            causticPattern = pow(0.5 + 0.5 * sin(theta * 5.0 + t * 2.6 + wave1 * 1.8 - normDist * 44.0), 4.0);
+            caustic2 = pow(0.5 + 0.5 * cos(theta * 8.0 - t * 3.5 + wave2 * 1.5 + normDist * 34.0), 5.0);
+            colorPhase = (theta / 6.28318530718) + t * 0.22 + wave1 * 0.075 + normDist * 1.25;
         }
 
         float envelope = envIn * envOut * breathe;
@@ -387,7 +392,7 @@ enum MetalBorderAura {
             return SIMD4<Float>(Float(rgb.r), Float(rgb.g), Float(rgb.b), 1.0)
         }
 
-        let duration = max(1.0, Double(options.durationMs) / 1000.0)
+        let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
         let loopDuration: TimeInterval = options.hold ? 180.0 : (duration + 0.04)
         let maxFPS = items.map { $0.maxFramesPerSecond }.max() ?? 60
 
@@ -617,8 +622,10 @@ enum MetalBorderAura {
                 isFinished = true
                 return true
             }
-            if lastFrameTime > 0, now - lastFrameTime < 0.2 {
+            if lastFrameTime > 0, now - lastFrameTime < 0.2, fadeStart == nil {
                 // Display links are delivering frames; they own cancellation too.
+                // While a fade is in flight the watchdog keeps ticking at 50 ms, so
+                // a stalled link can never collapse the 140 ms dissolve into one frame.
                 return false
             }
             return tickAll(now: now)
@@ -780,7 +787,9 @@ enum MetalBorderAura {
         window.level = .statusBar
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
         window.isReleasedWhenClosed = false
-        window.alphaValue = 1
+        // Start invisible: the first tick raises alpha, so a hold that is
+        // cancelled during setup never flashes at full intensity for one frame.
+        window.alphaValue = 0
         // Invisible in Zoom/Meet/recordings unless explicitly opted in.
         window.sharingType = sharingType
         return window

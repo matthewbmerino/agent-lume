@@ -37,8 +37,23 @@ public struct NotificationDecision: Equatable {
 }
 
 public enum HookDecision {
-    /// Antigravity `Stop` hook routing.
-    /// ERROR -> error preset, USER_CANCELED -> silent no-op, anything else -> antigravity.
+    /// Antigravity tools that mean "the user is needed right now".
+    static let antigravityUserPromptTools: Set<String> = [
+        "ask_question", "notify_user", "request_user_input", "ask_user",
+    ]
+
+    /// Hermes events that fire right before a human is asked for something:
+    /// the unified CLI/Gateway approval, `clarify` questions, sudo prompts and
+    /// MCP elicitations.
+    static let hermesHumanInputEvents: Set<String> = [
+        "on_human_input_request", "pre_approval_request", "on_session_prompt",
+    ]
+
+    /// Antigravity `Stop` and `PreToolUse` hook routing.
+    ///
+    /// - `PreToolUse` for a user-prompt tool -> approval, any other tool -> no-op.
+    /// - `Stop`: ERROR -> error preset, USER_CANCELED -> silent no-op,
+    ///   anything else -> antigravity.
     public static func antigravity(payload: Data?) -> NotificationDecision {
         guard let payload, !payload.isEmpty else {
             return .noOp("empty-stdin")
@@ -46,6 +61,17 @@ public enum HookDecision {
         guard let object = try? JSONSerialization.jsonObject(with: payload),
               let dict = object as? [String: Any] else {
             return .noOp("malformed-json")
+        }
+
+        if let event = hookEventName(dict), normalizedEvent(event) == "pretooluse" {
+            guard let tool = toolName(dict)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !tool.isEmpty else {
+                return .noOp("preToolUse-ignored")
+            }
+            guard antigravityUserPromptTools.contains(tool.lowercased()) else {
+                return .noOp("preToolUse-ignored")
+            }
+            return .notify("approval", "preToolUse=\(tool)")
         }
 
         let rawReason = (dict["terminationReason"] as? String)
@@ -70,8 +96,23 @@ public enum HookDecision {
         }
     }
 
-    /// Hermes `on_session_end` / `subagent_stop` hook routing.
-    /// interrupted -> no-op, failed -> error, otherwise hermes.
+    /// Antigravity's stdout contract. `PreToolUse` requires an explicit
+    /// `decision`; an empty `{}` can fail its validation, so every other event
+    /// keeps the historical `{}` reply.
+    public static func antigravityResponseJSON(payload: Data?) -> String {
+        guard let payload,
+              !payload.isEmpty,
+              let dict = (try? JSONSerialization.jsonObject(with: payload)) as? [String: Any],
+              let event = hookEventName(dict),
+              normalizedEvent(event) == "pretooluse" else {
+            return "{}"
+        }
+        return "{\"decision\":\"allow\"}"
+    }
+
+    /// Hermes `on_session_end` / `on_human_input_request` hook routing.
+    /// A human-input event -> approval, interrupted -> no-op, failed -> error,
+    /// otherwise hermes.
     public static func hermes(payload: Data?) -> NotificationDecision {
         guard let payload, !payload.isEmpty else {
             return .noOp("empty-stdin")
@@ -83,6 +124,11 @@ public enum HookDecision {
 
         let extra = dict["extra"] as? [String: Any] ?? [:]
         let nested = dict["payload"] as? [String: Any] ?? [:]
+
+        if let event = firstString(["hook_event_name", "event"], in: [dict, extra, nested]),
+           hermesHumanInputEvents.contains(event.lowercased()) {
+            return .notify("approval", "event=\(event)")
+        }
 
         func flag(_ key: String) -> Bool {
             for source in [extra, dict, nested] {
@@ -97,6 +143,40 @@ public enum HookDecision {
         if flag("failed") { return .notify("error", "failed") }
         if flag("completed") { return .notify("hermes", "completed") }
         return .notify("hermes", "session-end")
+    }
+
+    static func hookEventName(_ dict: [String: Any]) -> String? {
+        firstString(["hookEventName", "hook_event_name"], in: [dict])
+    }
+
+    private static func toolName(_ dict: [String: Any]) -> String? {
+        for key in ["toolCall", "tool_call"] {
+            if let nested = dict[key] as? [String: Any], let name = nested["name"] as? String {
+                return name
+            }
+        }
+        for key in ["toolName", "tool_name"] {
+            if let name = dict[key] as? String { return name }
+        }
+        return nil
+    }
+
+    /// Case-insensitive event key, with `_`/`-` folded away so `PreToolUse`,
+    /// `pre_tool_use` and `pretooluse` all match.
+    static func normalizedEvent(_ raw: String) -> String {
+        raw.lowercased().filter { $0 != "_" && $0 != "-" && !$0.isWhitespace }
+    }
+
+    private static func firstString(_ keys: [String], in sources: [[String: Any]]) -> String? {
+        for source in sources {
+            for key in keys {
+                if let value = source[key] as? String {
+                    let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+        }
+        return nil
     }
 
     public static func truthy(_ value: Any) -> Bool {

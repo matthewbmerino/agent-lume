@@ -142,8 +142,8 @@ public struct AwakeLeaseStore {
         minBatteryPercent: Int,
         now: Double = Date().timeIntervalSince1970
     ) throws -> AwakeLease {
-        let lock = lockStore()
-        defer { lock?.close() }
+        guard let lock = lockStore() else { throw CocoaError(.fileLocking) }
+        defer { lock.close() }
 
         let ttl = max(ttlSeconds, 1)
         let lease = AwakeLease(
@@ -161,8 +161,8 @@ public struct AwakeLeaseStore {
     /// Drops one session's lease. Returns how many leases remain active.
     @discardableResult
     public func remove(session: String, now: Double = Date().timeIntervalSince1970) throws -> Int {
-        let lock = lockStore()
-        defer { lock?.close() }
+        guard let lock = lockStore() else { throw CocoaError(.fileLocking) }
+        defer { lock.close() }
 
         var leases = activeLeases(now: now)
         let before = leases.count
@@ -189,6 +189,13 @@ public struct AwakeLeaseStore {
     }
 
     public func clear() {
+        let lock = lockStore()
+        defer { lock?.close() }
+        clearUnlocked()
+    }
+
+    /// Caller already holds `awake-leases.lock` (e.g. the boot sweep).
+    func clearUnlocked() {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
@@ -196,10 +203,16 @@ public struct AwakeLeaseStore {
 
     /// Short blocking lock around the lease read-modify-write, so two agents starting
     /// a hold at the same instant cannot drop each other's lease. Deliberately not
-    /// `awake.lock`: the holder keeps that one for its whole lifetime.
+    /// `awake.lock`: the holder keeps that one for its whole lifetime. Nil when the
+    /// lock cannot be taken at all — callers fail closed instead of racing.
     private func lockStore() -> FileLockHandle? {
-        let lock = FileLockHandle(url: directory.appendingPathComponent(AwakeLeaseStore.lockName))
-        lock?.lockBlocking()
+        guard let lock = FileLockHandle(url: directory.appendingPathComponent(AwakeLeaseStore.lockName)) else {
+            return nil
+        }
+        guard lock.lockBlocking() else {
+            lock.close()
+            return nil
+        }
         return lock
     }
 
@@ -297,9 +310,17 @@ public struct AwakeController {
             return
         }
         // The pid file can outlive a crashed holder; never signal a recycled pid that
-        // now belongs to some other program.
-        guard AwakeController.processPath(pid: pid)?.hasSuffix("/agent-lume") == true else { return }
+        // now belongs to some other program. Compared case-insensitively on the
+        // basename so a renamed install (`AgentLume`) still self-heals.
+        guard let path = AwakeController.processPath(pid: pid),
+              AwakeController.isOurProcessPath(path) else { return }
         kill(pid, SIGTERM)
+    }
+
+    /// True when `path` is an agent-lume executable of any capitalisation.
+    public static func isOurProcessPath(_ path: String) -> Bool {
+        let name = URL(fileURLWithPath: path).lastPathComponent.lowercased()
+        return name == SetupCommand.binaryName
     }
 
     /// Absolute path of a running process, used to confirm a pid is still our holder.

@@ -161,11 +161,31 @@ public final class ScreenEdgeGlowActuator {
         return renderAuroraFallback(palette: palette, options: options)
     }
 
+    /// Playback length shared by both render paths, so `--duration 300` is 300 ms
+    /// on Metal and on the CoreAnimation fallback alike.
+    public static func playbackSeconds(_ durationMs: Int) -> Double {
+        max(0.3, Double(durationMs) / 1000.0)
+    }
+
+    /// Post-loop fade. A preempted transient glow dissolves over 140 ms (matching
+    /// the Metal path), while a `--hold` aura gets a softer 280 ms release.
+    public static func fadeSeconds(hold: Bool) -> Double {
+        hold ? 0.28 : 0.14
+    }
+
+    /// True when the animated ribbon layers should spin/orbit. Reduce Motion and
+    /// Low Power Mode both fall back to a still life.
+    public static func shouldAnimate(reduceMotion: Bool, lowPowerMode: Bool) -> Bool {
+        !reduceMotion && !lowPowerMode
+    }
+
     /// CoreAnimation fallback: three swirling conic gradient ribbons wrapped around
     /// every screen bezel. Used when Metal is unavailable (VM, unsupported GPU).
     private func renderAuroraFallback(palette: [RGB], options: Options) -> Bool {
-        let duration = max(0.35, Double(options.durationMs) / 1000.0)
+        let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
         let reduceMotion = OverlayEtiquette.liveReduceMotion()
+        let lowPowerMode = OverlayEtiquette.liveLowPowerMode()
+        let animate = ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: reduceMotion, lowPowerMode: lowPowerMode)
         let sharingType = OverlayEtiquette.windowSharingType()
         var windows: [NSWindow] = []
 
@@ -184,6 +204,11 @@ public final class ScreenEdgeGlowActuator {
             rgb.mixed(with: white, amount: idx.isMultiple(of: 2) ? 0.58 : 0.25)
         }
         let specularCG = closedCGColors(specularPalette)
+
+        // A hold lives up to 180 s: its ribbons keep travelling the whole time
+        // instead of freezing after one playback-length rotation.
+        let ribbonDuration = options.hold ? 24.0 : duration
+        let repeats = options.hold
 
         for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
             let frame = screen.frame
@@ -204,7 +229,7 @@ public final class ScreenEdgeGlowActuator {
             window.level = .statusBar
             window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
             window.isReleasedWhenClosed = false
-            window.alphaValue = 1
+            window.alphaValue = 0
             // Stay invisible in Zoom/Meet/recordings unless explicitly opted in.
             window.sharingType = sharingType
 
@@ -212,7 +237,10 @@ public final class ScreenEdgeGlowActuator {
             content.wantsLayer = true
             content.layerUsesCoreImageFilters = true
 
-            guard let rootLayer = content.layer else { continue }
+            guard let rootLayer = content.layer else {
+                window.close()
+                continue
+            }
             rootLayer.backgroundColor = NSColor.clear.cgColor
             rootLayer.masksToBounds = true
             rootLayer.contentsScale = scale
@@ -234,19 +262,21 @@ public final class ScreenEdgeGlowActuator {
                 lineWidth: 46,
                 inset: -10,
                 cornerRadius: radius,
-                blurRadius: 34,
+                blurRadius: lowPowerMode ? 0 : 34,
                 baseOpacity: 0.86,
                 rotationFrom: 0,
-                rotationTo: reduceMotion ? 0 : .pi * 1.45,
+                rotationTo: animate ? .pi * 1.45 : 0,
                 orbitRadius: 0,
-                duration: duration,
-                useScreenBlend: false
+                duration: ribbonDuration,
+                repeats: repeats,
+                useScreenBlend: !lowPowerMode
             )
-            if !reduceMotion {
+            if animate {
                 let swell = CAKeyframeAnimation(keyPath: "transform.scale")
                 swell.values = [1.022, 0.996, 1.007, 0.998, 1.024]
                 swell.keyTimes = [0.0, 0.18, 0.52, 0.76, 1.0]
-                swell.duration = duration
+                swell.duration = ribbonDuration
+                swell.repeatCount = repeats ? .infinity : 1
                 swell.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
                 swell.isRemovedOnCompletion = false
                 swell.fillMode = .both
@@ -262,13 +292,14 @@ public final class ScreenEdgeGlowActuator {
                 lineWidth: 20,
                 inset: -3,
                 cornerRadius: radius,
-                blurRadius: 14,
+                blurRadius: lowPowerMode ? 0 : 14,
                 baseOpacity: 0.92,
                 rotationFrom: 0.4,
-                rotationTo: reduceMotion ? 0.4 : 0.4 - .pi * 1.25,
-                orbitRadius: reduceMotion ? 0 : min(frame.width, frame.height) * 0.055,
-                duration: duration,
-                useScreenBlend: true
+                rotationTo: animate ? 0.4 - .pi * 1.25 : 0.4,
+                orbitRadius: animate ? min(frame.width, frame.height) * 0.055 : 0,
+                duration: ribbonDuration,
+                repeats: repeats,
+                useScreenBlend: !lowPowerMode
             )
             auroraRoot.addSublayer(liquidLayer)
 
@@ -280,13 +311,14 @@ public final class ScreenEdgeGlowActuator {
                 lineWidth: 4.5,
                 inset: 0.5,
                 cornerRadius: radius,
-                blurRadius: 2.2,
+                blurRadius: lowPowerMode ? 0 : 2.2,
                 baseOpacity: 0.96,
                 rotationFrom: -0.3,
-                rotationTo: reduceMotion ? -0.3 : -0.3 + .pi * 2.2,
+                rotationTo: animate ? -0.3 + .pi * 2.2 : -0.3,
                 orbitRadius: 0,
-                duration: duration,
-                useScreenBlend: true
+                duration: ribbonDuration,
+                repeats: repeats,
+                useScreenBlend: !lowPowerMode
             )
             auroraRoot.addSublayer(rimLayer)
 
@@ -338,6 +370,7 @@ public final class ScreenEdgeGlowActuator {
             }
 
             window.contentView = content
+            window.alphaValue = 1
             window.orderFrontRegardless()
             windows.append(window)
         }
@@ -350,16 +383,16 @@ public final class ScreenEdgeGlowActuator {
             RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
         }
 
-        if options.hold {
-            let fadeStart = Date()
-            let fadeDuration = 0.28
-            while true {
-                let elapsed = Date().timeIntervalSince(fadeStart)
-                let alpha = max(0.0, 1.0 - elapsed / fadeDuration)
-                for window in windows { window.alphaValue = alpha }
-                if elapsed >= fadeDuration { break }
-                RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
-            }
+        // Always dissolve rather than snap: 140 ms on preemption (Metal parity),
+        // 280 ms after a hold.
+        let fadeDuration = ScreenEdgeGlowActuator.fadeSeconds(hold: options.hold)
+        let fadeStart = Date()
+        while true {
+            let elapsed = Date().timeIntervalSince(fadeStart)
+            let alpha = max(0.0, 1.0 - elapsed / fadeDuration)
+            for window in windows { window.alphaValue = alpha }
+            if elapsed >= fadeDuration { break }
+            RunLoop.current.run(mode: .default, before: Date().addingTimeInterval(0.016))
         }
 
         for window in windows {
@@ -392,6 +425,7 @@ public final class ScreenEdgeGlowActuator {
         rotationTo: CGFloat,
         orbitRadius: CGFloat,
         duration: CFTimeInterval,
+        repeats: Bool = false,
         useScreenBlend: Bool
     ) -> CALayer {
         // Parent blur layer blurs the already-masked gradient so the inner edge dissolves smoothly.
@@ -448,6 +482,7 @@ public final class ScreenEdgeGlowActuator {
         spin.fromValue = rotationFrom
         spin.toValue = rotationTo
         spin.duration = duration
+        spin.repeatCount = repeats ? .infinity : 1
         spin.timingFunction = CAMediaTimingFunction(controlPoints: 0.25, 0.1, 0.25, 1.0)
         spin.fillMode = .both
         spin.isRemovedOnCompletion = false
@@ -463,6 +498,7 @@ public final class ScreenEdgeGlowActuator {
                 NSValue(point: CGPoint(x: center.x + orbitRadius, y: center.y)),
             ]
             orbit.duration = duration
+            orbit.repeatCount = repeats ? .infinity : 1
             orbit.calculationMode = .cubicPaced
             orbit.fillMode = .both
             orbit.isRemovedOnCompletion = false

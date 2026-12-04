@@ -223,7 +223,10 @@ public enum CLIParser {
         var args = arguments
         guard !args.isEmpty else { return .help }
 
-        if args.contains("--help") || args.contains("-h") || args[0] == "help" {
+        // `-h`/`--help` must only short-circuit our own flags: `awake -- make -h`
+        // passes the rest of the argv to the wrapped command.
+        let head = args.prefix { $0 != "--" }
+        if head.contains("--help") || head.contains("-h") || args[0] == "help" {
             return .help
         }
         if args[0] == "version" || args[0] == "--version" {
@@ -605,15 +608,30 @@ public enum Detacher {
             PulseLog.warn("detach: cannot resolve own executable path; running inline")
             return false
         }
+        return spawnProcess(executable: executable, arguments: argumentsWithoutDetach(arguments))
+    }
+
+    /// The one spawn path every detached child goes through.
+    ///
+    /// All three standard descriptors are `/dev/null`, so a child that lives for
+    /// up to 180 s (`--hold`) can never keep the *hook runner's* stdout pipe open
+    /// — that would make Antigravity / Claude Code / Hermes block until their 5 s
+    /// hook timeout. `FileHandle.nullDevice` is non-optional on purpose:
+    /// `FileHandle(forWritingAtPath:)` returns nil on failure, and a nil
+    /// `standardOutput` would silently fall back to inheriting our pipe.
+    /// Foundation spawns through `posix_spawn` with `POSIX_SPAWN_CLOEXEC_DEFAULT`,
+    /// so no other descriptor of ours leaks into the child either.
+    @discardableResult
+    public static func spawnProcess(executable: String, arguments: [String]) -> Bool {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = argumentsWithoutDetach(arguments)
+        process.arguments = arguments
         var environment = ProcessInfo.processInfo.environment
         environment[environmentKey] = "1"
         process.environment = environment
-        process.standardInput = FileHandle(forReadingAtPath: "/dev/null")
-        process.standardOutput = FileHandle(forWritingAtPath: "/dev/null")
-        process.standardError = FileHandle(forWritingAtPath: "/dev/null")
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
         do {
             try process.run()
             return true
@@ -636,6 +654,13 @@ private func agentPulseSignalHandler(_ signalNumber: Int32) {
 
 public enum SignalTrap {
     public static func install() {
+        // Touch the shared flag before installing handlers: a signal landing
+        // between install() and the first ordinary read must never trigger the
+        // lazy `swift_once` + allocation inside an async-signal handler.
+        _ = CancelFlag.shared.isCancelled
+        // A hook runner that stops draining our stdout must not kill us with
+        // SIGPIPE: the contract is "always exit 0 and print valid JSON".
+        signal(SIGPIPE, SIG_IGN)
         for sig in [SIGINT, SIGTERM, SIGHUP, SIGUSR1] {
             signal(sig, agentPulseSignalHandler)
         }
@@ -645,22 +670,42 @@ public enum SignalTrap {
 // MARK: - Stdin
 
 public enum StdInReader {
+    /// Largest hook payload we keep. One decision needs the head of one JSON
+    /// object; anything beyond this is a runaway producer and simply ignored.
+    public static let defaultPayloadLimit = 1 << 20
+
     /// Reads stdin until EOF or `timeoutMs`, never blocking a hook indefinitely.
-    public static func readAll(timeoutMs: Int = 500) -> Data {
+    ///
+    /// - closed stdin / `/dev/null` returns immediately with no data.
+    /// - partial reads are concatenated; `EINTR` retries instead of truncating.
+    /// - the result is capped at `payloadLimit` bytes.
+    public static func readAll(
+        timeoutMs: Int = 500,
+        descriptor: Int32 = STDIN_FILENO,
+        payloadLimit: Int = StdInReader.defaultPayloadLimit
+    ) -> Data {
         var data = Data()
+        let limit = max(payloadLimit, 1)
         var buffer = [UInt8](repeating: 0, count: 8192)
         let deadline = Date().addingTimeInterval(Double(max(timeoutMs, 50)) / 1000.0)
         while Date() < deadline {
-            var descriptor = pollfd(fd: STDIN_FILENO, events: Int16(POLLIN), revents: 0)
-            let ready = poll(&descriptor, 1, 25)
+            var pollDescriptor = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&pollDescriptor, 1, 25)
             if ready > 0 {
-                let count = read(STDIN_FILENO, &buffer, buffer.count)
+                let count = read(descriptor, &buffer, buffer.count)
                 if count > 0 {
                     data.append(contentsOf: buffer[0..<count])
+                    if data.count >= limit {
+                        data = data.prefix(limit)
+                        break
+                    }
                     continue
                 }
-                break // EOF or read error
+                if count < 0, errno == EINTR { continue }
+                break // EOF, or a read error we cannot recover from
             } else if ready == 0 {
+                continue
+            } else if errno == EINTR {
                 continue
             } else {
                 break
@@ -743,12 +788,17 @@ public struct Runner {
 
     /// Queues the glow and arranges for it to be replayed on return.
     private func deferGlow(_ request: PulseRequest) -> Int32 {
+        let now = Date().timeIntervalSince1970
         let pending = PendingAura(
             agent: request.agent,
             colorHex: request.colorHex,
             colors: request.colors,
             durationMs: request.durationMs,
-            display: request.display
+            display: request.display,
+            createdAt: now,
+            // Anchor the wait window to the machine's own uptime clock too, so a
+            // glow queued before an overnight sleep is not expired by morning.
+            uptimeAtCreatedAt: ProcessInfo.processInfo.systemUptime
         )
         let maxWait = config.resolvedRevisitMaxWaitSeconds
         do {

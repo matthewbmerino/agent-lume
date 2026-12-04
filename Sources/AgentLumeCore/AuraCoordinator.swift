@@ -192,8 +192,14 @@ public struct AuraCoordinator {
             confirmed = hasLeaseFile()
         }
         guard confirmed else { return false }
-        try? FileManager.default.removeItem(at: fileURL)
-        return true
+        // Only report the sweep when the record is actually gone; `try?` would say
+        // "cleaned" while leaving a ghost lease behind.
+        do {
+            try FileManager.default.removeItem(at: fileURL)
+            return true
+        } catch {
+            return !hasLeaseFile()
+        }
     }
 
     // MARK: Storage

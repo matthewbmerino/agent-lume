@@ -9,7 +9,7 @@ private func fail(_ message: String, code: Int32 = 2) -> Never {
     exit(code)
 }
 
-private let version = "1.3.3"
+private let version = "1.4.0"
 
 /// Session id used by `agent-lume awake` leases.
 private func defaultSessionID() -> String {
@@ -544,13 +544,17 @@ case let .hook(kind, dryRun):
     let payload = StdInReader.readAll(timeoutMs: 500)
     let decision: NotificationDecision
     let sourceName: String
+    let response: String
     switch kind {
     case .agy:
         decision = HookDecision.antigravity(payload: payload)
         sourceName = "antigravity"
+        // PreToolUse needs an explicit `{"decision":"allow"}`; Stop keeps `{}`.
+        response = HookDecision.antigravityResponseJSON(payload: payload)
     case .hermes:
         decision = HookDecision.hermes(payload: payload)
         sourceName = "hermes"
+        response = "{}"
     }
 
     let loaded = ConfigLoader.load(from: ConfigLoader.defaultConfigURL())
@@ -565,24 +569,25 @@ case let .hook(kind, dryRun):
     }
 
     if dryRun {
-        // Hooks must always answer `{}` on stdout and exit 0, even in dry-run.
+        // Hooks must always answer on stdout and exit 0, even in dry-run.
         let note = suppressed.map { "suppressed (\($0))" } ?? decision.reason
         FileHandle.standardError.write(Data(("agent-lume: dry-run \(kind.rawValue): \(note)\n").utf8))
-        print("{}")
+        print(response)
         exit(0)
     }
 
     if let suppressed {
         FileHandle.standardError.write(Data(("agent-lume: no-op (\(suppressed))\n").utf8))
     } else if let forwarded = HookDecision.notifyArguments(for: decision, source: sourceName, detach: true) {
-        // Fire-and-forget: print {} immediately and let the detached child do the work.
+        // Fire-and-forget: print the response immediately and let the detached
+        // child do the work.
         if Detacher.respawn(arguments: forwarded) == false {
             PulseLog.warn("hook: could not detach notifier; notification skipped")
         }
     } else {
         FileHandle.standardError.write(Data(("agent-lume: no-op (\(decision.reason))\n").utf8))
     }
-    print("{}")
+    print(response)
     exit(0)
 
 case .configShow(let path):

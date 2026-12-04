@@ -257,6 +257,27 @@ public enum TestSpec {
             t.expect(loaded.loadedFromDisk, "legacy config read from disk")
         },
 
+        TestCase("configLenientVersionDecode") { t in
+            // A single bad value must drop just that key, never the whole file.
+            let typo = ##"{"version":"two","mode":"lively","presets":{"claude":{"color":"#112233"}}}"##
+            guard let typoData = typo.data(using: .utf8),
+                  let typoConfig = try? JSONDecoder().decode(PulseConfig.self, from: typoData) else {
+                t.expect(false, "a typo'd version key must not poison the config")
+                return
+            }
+            t.equal(typoConfig.version, 1, "a bad version falls back to 1")
+            t.equal(typoConfig.resolvedMode, .lively, "the valid mode still applies")
+            t.equal(typoConfig.preset(for: "claude").colorHex, "#112233", "the valid preset still applies")
+
+            let nullVersion = #"{"version":null}"#
+            let decodedNull = nullVersion.data(using: .utf8).flatMap { try? JSONDecoder().decode(PulseConfig.self, from: $0) }
+            t.equal(decodedNull?.version, 1, "a null version falls back to 1")
+
+            let validVersion = #"{"version":2}"#
+            let decodedValid = validVersion.data(using: .utf8).flatMap { try? JSONDecoder().decode(PulseConfig.self, from: $0) }
+            t.equal(decodedValid?.version, 2, "a valid version is preserved")
+        },
+
         TestCase("presetResolutionAndCustomFallback") { t in
             let config = PulseConfig.defaultConfig
             t.equal(config.preset(for: "HERMES").colorHex, "#0A84FF", "case-insensitive lookup")
@@ -353,6 +374,103 @@ public enum TestSpec {
             t.expect(decide("{\"terminationReason\":\"ERROR\"}").reason.contains("ERROR"), "reason string captured")
         },
 
+        TestCase("antigravityPreToolUseRouting") { t in
+            func payload(_ object: [String: Any]) -> Data {
+                (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+            }
+            func decide(_ object: [String: Any]) -> NotificationDecision {
+                HookDecision.antigravity(payload: payload(object))
+            }
+
+            for tool in ["ask_question", "notify_user", "request_user_input", "ask_user", "Ask_Question"] {
+                let decision = decide(["hookEventName": "PreToolUse", "toolCall": ["name": tool]])
+                t.equal(decision.presetName, "approval", "\(tool) asks the user")
+                t.expect(decision.reason.contains(tool), "\(tool) is named in the reason")
+            }
+            t.equal(
+                decide(["hook_event_name": "pre_tool_use", "tool_call": ["name": "ask_question"]]).presetName,
+                "approval",
+                "snake_case event and tool call keys"
+            )
+            t.equal(
+                decide(["hookEventName": "PreToolUse", "toolName": "notify_user"]).presetName,
+                "approval",
+                "flat toolName fallback"
+            )
+            t.equal(
+                decide(["hookEventName": "PreToolUse", "tool_name": "request_user_input"]).presetName,
+                "approval",
+                "flat tool_name fallback"
+            )
+            t.expect(
+                decide(["hookEventName": "PreToolUse", "toolCall": ["name": "bash"]]).isNoOp,
+                "an ordinary tool is ignored"
+            )
+            t.expect(
+                decide(["hookEventName": "PreToolUse", "toolCall": ["name": "  "]]).isNoOp,
+                "a blank tool name is ignored"
+            )
+            t.expect(
+                decide(["hookEventName": "PreToolUse"]).isNoOp,
+                "PreToolUse without a tool is ignored"
+            )
+
+            // Stop routing is untouched by the new branch.
+            t.equal(decide(["terminationReason": "NO_TOOLL_CALL"]).presetName, "antigravity", "Stop still completes")
+            t.equal(decide(["hookEventName": "Stop", "terminationReason": "ERROR"]).presetName, "error", "Stop still errors")
+
+            // stdout contract: PreToolUse needs an explicit decision, everything else `{}`.
+            t.equal(
+                HookDecision.antigravityResponseJSON(payload: payload(["hookEventName": "PreToolUse", "toolCall": ["name": "bash"]])),
+                #"{"decision":"allow"}"#,
+                "PreToolUse answers allow even when it glows nothing"
+            )
+            t.equal(
+                HookDecision.antigravityResponseJSON(payload: payload(["hook_event_name": "pre_tool_use"])),
+                #"{"decision":"allow"}"#,
+                "snake_case PreToolUse answers allow"
+            )
+            t.equal(
+                HookDecision.antigravityResponseJSON(payload: payload(["hookEventName": "Stop"])),
+                "{}",
+                "Stop keeps the historical empty object"
+            )
+            t.equal(HookDecision.antigravityResponseJSON(payload: nil), "{}", "nil payload answers {}")
+            t.equal(HookDecision.antigravityResponseJSON(payload: Data("not json".utf8)), "{}", "malformed payload answers {}")
+
+            // A mid-flow question must break through calm mode even inside a delegated,
+            // not-fully-idle Antigravity subagent.
+            let delegated = [
+                "ANTIGRAVITY_AGENT": "1",
+                "ANTIGRAVITY_SOURCE_METADATA": #"{"conversationId":"child-2","rootConversationId":"root-1"}"#,
+            ]
+            let approvalPayload = payload([
+                "hookEventName": "PreToolUse",
+                "toolCall": ["name": "ask_question"],
+                "fullyIdle": false,
+            ])
+            t.isNil(
+                DelegationFilter.suppressionReason(
+                    mode: .calm,
+                    preset: "approval",
+                    sourceAgent: "antigravity",
+                    environment: delegated,
+                    payload: approvalPayload
+                ),
+                "PreToolUse ask_question breaks through calm mode inside a subagent"
+            )
+            t.isNotNil(
+                DelegationFilter.suppressionReason(
+                    mode: .calm,
+                    preset: "antigravity",
+                    sourceAgent: "antigravity",
+                    environment: delegated,
+                    payload: approvalPayload
+                ),
+                "the same subagent's completion is still muted"
+            )
+        },
+
         TestCase("hermesHookRouting") { t in
             func decide(_ json: String) -> NotificationDecision {
                 HookDecision.hermes(payload: json.data(using: .utf8))
@@ -366,6 +484,59 @@ public enum TestSpec {
             t.equal(decide("{\"hook_event_name\":\"on_session_end\"}").presetName, "hermes", "bare session end")
             t.expect(decide("").isNoOp, "empty is a no-op")
             t.expect(decide("{oops").isNoOp, "malformed is a no-op")
+        },
+
+        TestCase("hermesHumanInputRouting") { t in
+            func decide(_ json: String) -> NotificationDecision {
+                HookDecision.hermes(payload: json.data(using: .utf8))
+            }
+
+            for event in ["on_human_input_request", "pre_approval_request", "on_session_prompt", "ON_HUMAN_INPUT_REQUEST"] {
+                let decision = decide("{\"hook_event_name\":\"\(event)\"}")
+                t.equal(decision.presetName, "approval", "\(event) needs a human")
+                t.expect(decision.reason.contains(event), "\(event) is named in the reason")
+            }
+            t.equal(
+                decide("{\"event\":\"on_human_input_request\"}").presetName,
+                "approval",
+                "the short event key works too"
+            )
+            t.equal(
+                decide("{\"extra\":{\"event\":\"on_human_input_request\"}}").presetName,
+                "approval",
+                "an event nested in extra works too"
+            )
+            // The approval branch wins over a stale completion flag.
+            t.equal(
+                decide("{\"hook_event_name\":\"on_human_input_request\",\"extra\":{\"completed\":true}}").presetName,
+                "approval",
+                "human input outranks a completion flag"
+            )
+            t.equal(
+                decide("{\"hook_event_name\":\"on_session_end\",\"extra\":{\"completed\":true}}").presetName,
+                "hermes",
+                "session end still completes normally"
+            )
+
+            let delegated = ["ANTIGRAVITY_AGENT": "1"]
+            t.isNil(
+                DelegationFilter.suppressionReason(
+                    mode: .calm,
+                    preset: "approval",
+                    sourceAgent: "hermes",
+                    environment: delegated
+                ),
+                "Hermes approval breaks through calm mode"
+            )
+            t.isNotNil(
+                DelegationFilter.suppressionReason(
+                    mode: .calm,
+                    preset: "hermes",
+                    sourceAgent: "hermes",
+                    environment: delegated
+                ),
+                "Hermes completion stays muted in calm mode"
+            )
         },
 
         TestCase("hookSpawnArguments") { t in
@@ -471,6 +642,113 @@ public enum TestSpec {
             )
             t.expect(Detacher.isAlreadyDetached(environment: ["AGENT_LUME_DETACHED": "1"]), "env guard detected")
             t.expect(!Detacher.isAlreadyDetached(environment: [:]), "env guard absent")
+        },
+
+        TestCase("detacherSpawnIsolatesStdio") { t in
+            let dir = makeTempDir("detacher-stdio")
+            defer { removeTempDir(dir) }
+            let target = dir.appendingPathComponent("stdout.txt")
+
+            // A detached child must never inherit our stdout: a `--hold` notifier can
+            // live for minutes, and Antigravity/Claude/Hermes would block on the pipe.
+            let probe = "exec 3>&1; if [ \"$(stat -f '%d:%i' /dev/fd/3)\" = \"$(stat -f '%d:%i' /dev/null)\" ]; "
+                + "then echo null > \(target.path); else echo other > \(target.path); fi"
+            let spawned = Detacher.spawnProcess(
+                executable: "/bin/sh",
+                arguments: ["-c", probe]
+            )
+            t.expect(spawned, "the child spawns")
+
+            let deadline = Date().addingTimeInterval(3)
+            while !FileManager.default.fileExists(atPath: target.path), Date() < deadline {
+                usleep(10_000)
+            }
+            let observed = (try? String(contentsOf: target, encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            t.equal(observed, "null", "stdout is redirected to /dev/null")
+
+            t.expect(
+                !Detacher.spawnProcess(executable: "/nonexistent/agent-lume", arguments: []),
+                "a missing executable fails safely"
+            )
+
+            // Fire-and-forget: spawn returns without waiting for the child.
+            let started = Date()
+            t.expect(
+                Detacher.spawnProcess(executable: "/bin/sh", arguments: ["-c", "sleep 0.4"]),
+                "a long child still spawns"
+            )
+            t.expect(Date().timeIntervalSince(started) < 0.3, "spawn does not wait for the child")
+        },
+
+        TestCase("stdInReaderEdgeCases") { t in
+            let dir = makeTempDir("stdin-reader")
+            defer { removeTempDir(dir) }
+
+            func openRead(_ name: String, _ bytes: [UInt8]) -> Int32? {
+                let url = dir.appendingPathComponent(name)
+                guard (try? Data(bytes).write(to: url)) != nil else { return nil }
+                return open(url.path, O_RDONLY)
+            }
+
+            // EOF with no data.
+            if let fd = openRead("empty", []) {
+                let data = StdInReader.readAll(timeoutMs: 200, descriptor: fd)
+                t.equal(data.count, 0, "an immediately closed stdin reads as empty")
+                close(fd)
+            } else {
+                t.expect(false, "empty stdin fixture")
+            }
+
+            // A complete payload arrives whole.
+            if let fd = openRead("full", Array("{\"hook_event_name\":\"on_session_end\"}".utf8)) {
+                let data = StdInReader.readAll(timeoutMs: 200, descriptor: fd)
+                t.equal(String(decoding: data, as: UTF8.self), "{\"hook_event_name\":\"on_session_end\"}", "the whole payload is read")
+                close(fd)
+            } else {
+                t.expect(false, "full stdin fixture")
+            }
+
+            // Runaway producers are capped, so a hook cannot OOM on stdin.
+            if let fd = openRead("huge", Array(repeating: UInt8(ascii: "x"), count: 4096)) {
+                let data = StdInReader.readAll(timeoutMs: 200, descriptor: fd, payloadLimit: 1024)
+                t.equal(data.count, 1024, "the payload is capped at the limit")
+                close(fd)
+            } else {
+                t.expect(false, "huge stdin fixture")
+            }
+
+            // A writer that never closes must not block past the timeout.
+            var pipeFDs: [Int32] = [0, 0]
+            guard pipe(&pipeFDs) == 0 else { t.expect(false, "pipe created"); return }
+            let readEnd = pipeFDs[0]
+            let writeEnd = pipeFDs[1]
+            let started = Date()
+            let timedOut = StdInReader.readAll(timeoutMs: 60, descriptor: readEnd)
+            let elapsed = Date().timeIntervalSince(started)
+            t.equal(timedOut.count, 0, "no bytes before the timeout")
+            t.expect(elapsed >= 0.04, "the reader waits for the timeout instead of hanging")
+            t.expect(elapsed < 2.0, "the reader gives up promptly")
+            close(readEnd)
+            close(writeEnd)
+        },
+
+        TestCase("cliParsingAwakePassthrough") { t in
+            // `-h` after `--` belongs to the wrapped command, not to us.
+            if case let .awake(options)? = try? CLIParser.parse(["awake", "--", "make", "-h"]) {
+                t.equal(options.action, .run, "the command runs under the awake hold")
+                t.equal(options.command, ["make", "-h"], "the wrapped -h is passed through")
+            } else {
+                t.expect(false, "awake -- make -h did not parse")
+            }
+            if case let .awake(help)? = try? CLIParser.parse(["awake", "--ttl", "60", "--", "make", "--help"]) {
+                t.equal(help.command, ["make", "--help"], "the wrapped --help is passed through")
+                t.equal(help.ttlSeconds, 60, "our own flags still parse")
+            } else {
+                t.expect(false, "awake --ttl 60 -- make --help did not parse")
+            }
+            t.equal(try? CLIParser.parse(["--help"]), .help, "a bare --help still shows usage")
+            t.equal(try? CLIParser.parse(["awake", "-h"]), .help, "awake -h shows usage")
         },
 
         TestCase("cancelFlagLifecycle") { t in
@@ -593,6 +871,43 @@ public enum TestSpec {
             t.equal(SetupFormat.shorten("/var/log/other", homeDir: home), "/var/log/other", "outside home untouched")
         },
 
+        TestCase("setupCommandOwnershipPredicate") { t in
+            // The program, never the arguments, decides ownership.
+            for command in [
+                "/opt/agent-lume hook-hermes",
+                "~/.local/bin/agent-lume hook-agy",
+                "'/opt/My Tools/agent-lume' notify --agent approval --detach",
+                "exec \"/opt/agent-lume\" notify --agent claude --detach",
+                "/usr/bin/env AGENT_LUME_DEBUG=1 /opt/agent-lume hook-hermes",
+                "/usr/bin/env -u FOO /opt/agent-lume hook-hermes",
+                "AGENT_LUME_DEBUG=1 '/opt/agent-lume' hook-hermes",
+                "/opt/agent-lume hook-hermes # hand-edited comment",
+            ] {
+                t.expect(SetupCommand.isOurCommandString(command), "owned: \(command)")
+            }
+
+            for command in [
+                "echo \"check agent-lume status\"",
+                "echo agent-lume",
+                "/usr/bin/env -u agent-lume /usr/bin/true",
+                "/usr/local/bin/my-agent-lume notify --agent claude",
+                "agent-lume-helper hook-hermes",
+                "python3 /opt/agent-lume hook-hermes",
+                "/bin/sh -c '/opt/agent-lume hook-hermes'",
+                "'/opt/agent-lume hook-hermes",
+                "",
+            ] {
+                t.expect(!SetupCommand.isOurCommandString(command), "not owned: \(command)")
+            }
+
+            // The sub-command predicate is exact too.
+            t.expect(SetupCommand.isOurCommandString("/opt/agent-lume hook-hermes", running: ["hook-hermes"]), "hook-hermes matches")
+            t.expect(SetupCommand.isOurCommandString("exec \"/opt/agent-lume\" hook-hermes --quiet", running: ["hook-hermes"]), "leading exec is peeled")
+            t.expect(!SetupCommand.isOurCommandString("/opt/agent-lume notify --agent approval --detach", running: ["hook-hermes"]), "notify is not the hook")
+            t.expect(!SetupCommand.isOurCommandString("/opt/agent-lume hook-agy", running: ["hook-hermes"]), "hook-agy is a different hook")
+            t.expect(!SetupCommand.isOurCommandString("echo \"/opt/agent-lume hook-hermes\"", running: ["hook-hermes"]), "a wrapper is never ours")
+        },
+
         // MARK: - setup: Claude Code
 
         TestCase("setupClaudeMerge") { t in
@@ -637,6 +952,12 @@ public enum TestSpec {
             t.equal(group?["matcher"] as? String, "permission_prompt|elicitation_dialog", "notification matcher")
             t.equal(commands(group?["hooks"]), ["/opt/agent-lume notify --agent approval --detach"], "approval hook")
 
+            let preToolUse = hooks?["PreToolUse"] as? [Any]
+            t.equal(preToolUse?.count, 1, "one PreToolUse group")
+            let question = preToolUse?.first as? [String: Any]
+            t.equal(question?["matcher"] as? String, "AskUserQuestion", "AskUserQuestion matcher")
+            t.equal(commands(question?["hooks"]), ["/opt/agent-lume notify --agent approval --detach"], "mid-flow question approval hook")
+
             t.equal(manager.install(agent: .claude).changes.first?.status, .unchanged, "re-run is idempotent")
 
             let moved = SetupManager(homeDir: home, binaryPath: "/usr/local/bin/agent-lume")
@@ -647,9 +968,14 @@ public enum TestSpec {
             }
             let all = commands(updated)
             t.expect(!all.contains { $0.contains("/opt/agent-lume") }, "stale path gone")
-            t.equal(all.filter { $0.contains("agent-lume") }.count, 2, "still exactly two hooks")
+            t.equal(all.filter { $0.contains("agent-lume") }.count, 3, "still exactly three hooks")
             t.expect(all.contains("/usr/local/bin/agent-lume notify --agent claude --detach"), "Stop path refreshed")
             t.expect(all.contains("/usr/local/bin/agent-lume notify --agent approval --detach"), "Notification path refreshed")
+            t.equal(
+                commands((updated["hooks"] as? [String: Any])?["PreToolUse"]),
+                ["/usr/local/bin/agent-lume notify --agent approval --detach"],
+                "PreToolUse path refreshed"
+            )
 
             t.equal(moved.remove(agent: .claude).changes.first?.status, .updated, "remove rewrites")
             guard let strippedText = readHome(".claude/settings.json", in: home), let stripped = jsonObject(strippedText) else {
@@ -660,6 +986,7 @@ public enum TestSpec {
             t.expect(commands(stripped).contains("echo done"), "user hook survives")
             t.equal(stripped["model"] as? String, "opus", "settings survive removal")
             t.expect((stripped["hooks"] as? [String: Any])?["Notification"] == nil, "empty Notification array dropped")
+            t.expect((stripped["hooks"] as? [String: Any])?["PreToolUse"] == nil, "empty PreToolUse array dropped")
             t.equal(moved.remove(agent: .claude).changes.first?.status, .unchanged, "second remove is a no-op")
 
             let fresh = ClaudeSettingsEditor.apply(text: nil, binaryPath: "/opt/agent-lume")
@@ -696,6 +1023,70 @@ public enum TestSpec {
             t.equal(commands(notification?.first), ["echo keep"], "foreign command intact")
         },
 
+        TestCase("claudePreToolUseCoexistence") { t in
+            let bin = "/opt/agent-lume"
+            // A user (or another tool) already owns both PreToolUse shapes we care about:
+            // a Bash guard that blocks on failure, and its own AskUserQuestion notifier.
+            let foreign = """
+            {
+              "hooks": {
+                "PreToolUse": [
+                  {
+                    "matcher": "Bash",
+                    "onFailure": "block",
+                    "hooks": [
+                      { "type": "command", "command": "agent-enclave guard", "timeout": 4 }
+                    ]
+                  },
+                  {
+                    "matcher": "AskUserQuestion",
+                    "hooks": [
+                      { "type": "command", "command": "/usr/local/bin/other-notifier ask", "timeout": 4 }
+                    ]
+                  }
+                ]
+              }
+            }
+            """
+            let applied = ClaudeSettingsEditor.apply(text: foreign, binaryPath: bin)
+            t.expect(applied.changed, "our PreToolUse group is added")
+            guard let root = jsonObject(applied.text) else { t.expect(false, "merged settings unreadable"); return }
+            let groups = (root["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]] ?? []
+            t.equal(groups.count, 3, "foreign groups are never grafted onto")
+            t.equal(groups.first?["matcher"] as? String, "Bash", "foreign Bash matcher intact")
+            t.equal(groups.first?["onFailure"] as? String, "block", "foreign onFailure intact")
+            t.equal(commands(groups.first?["hooks"]), ["agent-enclave guard"], "foreign Bash command intact")
+            t.equal(groups[1]["matcher"] as? String, "AskUserQuestion", "foreign question matcher intact")
+            t.equal(commands(groups[1]["hooks"]), ["/usr/local/bin/other-notifier ask"], "foreign question command intact")
+            t.equal(groups.last?["matcher"] as? String, "AskUserQuestion", "our sibling group carries the matcher")
+            t.equal(commands(groups.last?["hooks"]), ["\(bin) notify --agent approval --detach"], "our approval hook is alone")
+
+            t.expect(!ClaudeSettingsEditor.apply(text: applied.text, binaryPath: bin).changed, "the merged shape is a fixed point")
+
+            // A lookalike program is not ours, so it must never be rewritten or removed.
+            let lookalike = #"{"hooks":{"PreToolUse":[{"matcher":"AskUserQuestion","hooks":[{"type":"command","command":"/usr/local/bin/my-agent-lume notify","timeout":4}]}]}}"#
+            let untouched = ClaudeSettingsEditor.apply(text: lookalike, binaryPath: bin)
+            t.expect(untouched.changed, "our group is still added next to the lookalike")
+            guard let lookalikeRoot = jsonObject(untouched.text) else { t.expect(false, "lookalike settings unreadable"); return }
+            let lookalikeGroups = (lookalikeRoot["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]] ?? []
+            t.equal(lookalikeGroups.count, 2, "the lookalike keeps its own group")
+            t.equal(commands(lookalikeGroups.first?["hooks"]), ["/usr/local/bin/my-agent-lume notify"], "lookalike command intact")
+            let lookalikeRemoved = ClaudeSettingsEditor.remove(text: untouched.text)
+            t.expect(lookalikeRemoved.changed, "remove drops only ours")
+            guard let finalRoot = jsonObject(lookalikeRemoved.text) else { t.expect(false, "stripped lookalike unreadable"); return }
+            let survivors = (finalRoot["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]] ?? []
+            t.equal(survivors.count, 1, "the lookalike group survives removal")
+            t.equal(commands(survivors.first?["hooks"]), ["/usr/local/bin/my-agent-lume notify"], "lookalike untouched to the byte")
+
+            let removed = ClaudeSettingsEditor.remove(text: applied.text)
+            t.expect(removed.changed, "remove rewrites the merged file")
+            guard let stripped = jsonObject(removed.text) else { t.expect(false, "stripped settings unreadable"); return }
+            let remaining = (stripped["hooks"] as? [String: Any])?["PreToolUse"] as? [[String: Any]] ?? []
+            t.equal(remaining.count, 2, "both foreign groups survive removal")
+            t.equal(remaining.first?["onFailure"] as? String, "block", "onFailure survives removal")
+            t.equal(commands(remaining.compactMap { $0["hooks"] }).sorted(), ["/usr/local/bin/other-notifier ask", "agent-enclave guard"], "foreign commands survive removal")
+        },
+
         // MARK: - setup: Antigravity
 
         TestCase("setupAntigravityHooks") { t in
@@ -714,6 +1105,29 @@ public enum TestSpec {
             t.equal(entry?["type"] as? String, "command", "entry type")
             t.equal(entry?["command"] as? String, "/opt/agent-lume hook-agy", "entry command")
             t.equal(entry?["timeout"] as? Int, 5, "entry timeout")
+
+            t.equal(
+                ((root["agent-lume"] as? [String: Any])?["Stop"] as? [Any])?.count,
+                1,
+                "exactly one Stop entry"
+            )
+            let preToolGroups = (root["agent-lume"] as? [String: Any])?["PreToolUse"] as? [[String: Any]]
+            t.equal(preToolGroups?.count, 1, "exactly one PreToolUse group")
+            t.equal(preToolGroups?.first?["matcher"] as? String, "ask_question|notify_user|request_user_input", "user-prompt matcher")
+            let preToolEntry = (preToolGroups?.first?["hooks"] as? [[String: Any]])?.first
+            t.equal(preToolEntry?["type"] as? String, "command", "PreToolUse entry type")
+            t.equal(preToolEntry?["command"] as? String, "/opt/agent-lume hook-agy", "PreToolUse command")
+            t.equal(preToolEntry?["timeout"] as? Int, 5, "PreToolUse timeout")
+
+            // Upgrading a v1.3 Stop-only install grows the PreToolUse group in place.
+            let stopOnly = #"{"agent-lume":{"Stop":[{"type":"command","command":"~/.local/bin/agent-lume hook-agy","timeout":5}]}}"#
+            let upgraded = AntigravityHooksEditor.apply(text: stopOnly, binaryPath: "/opt/agent-lume")
+            t.expect(upgraded.changed, "a Stop-only install is upgraded")
+            guard let upgradeRoot = jsonObject(upgraded.text) else { t.expect(false, "upgraded hooks.json unreadable"); return }
+            t.expect((upgradeRoot["agent-lume"] as? [String: Any])?["PreToolUse"] != nil, "PreToolUse added on upgrade")
+            t.equal(((upgradeRoot["agent-lume"] as? [String: Any])?["Stop"] as? [Any])?.count, 1, "the Stop entry is not duplicated")
+            t.expect(!upgraded.text.contains("~/.local/bin"), "the stale path is rewritten")
+            t.expect(!AntigravityHooksEditor.apply(text: upgraded.text, binaryPath: "/opt/agent-lume").changed, "the upgrade is a fixed point")
 
             t.expect(!AntigravityHooksEditor.apply(text: applied.text, binaryPath: "/opt/agent-lume").changed, "idempotent")
 
@@ -822,8 +1236,9 @@ public enum TestSpec {
             t.expect(empty.changed, "hooks block created")
             t.expect(empty.text.contains("hooks:"), "hooks key written")
             t.expect(empty.text.contains("  on_session_end:"), "session-end event written")
-            t.expect(empty.text.contains("- command: \"/opt/agent-lume hook-hermes\""), "command quoted")
-            t.expect(empty.text.contains("timeout: 5"), "timeout written")
+            t.expect(empty.text.contains("  on_human_input_request:"), "human-input event written")
+            t.equal(empty.text.components(separatedBy: "\n").filter { $0.contains("command: \"/opt/agent-lume hook-hermes\"") }.count, 2, "both events carry the command")
+            t.equal(empty.text.components(separatedBy: "\n").filter { $0 == "      timeout: 5" }.count, 2, "both events carry a timeout")
             t.expect(!HermesConfigEditor.apply(text: empty.text, binaryPath: bin).changed, "idempotent")
 
             let withOther = """
@@ -838,7 +1253,8 @@ public enum TestSpec {
             t.equal(merged.text.components(separatedBy: "\n").filter { $0 == "hooks:" }.count, 1, "never a second top-level hooks key")
             t.expect(merged.text.contains("on_subagent_stop"), "other event preserved")
             t.expect(merged.text.contains("echo hi"), "other command preserved")
-            t.expect(merged.text.contains("hook-hermes"), "our hook added")
+            t.expect(merged.text.contains("on_human_input_request"), "human-input event added")
+            t.equal(merged.text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count, 2, "both of our hooks added")
             t.expect(!HermesConfigEditor.apply(text: merged.text, binaryPath: bin).changed, "merged form is a fixed point")
 
             let withSessionEnd = """
@@ -853,7 +1269,8 @@ public enum TestSpec {
             t.expect(appended.changed, "item appended to the existing list")
             t.expect(appended.text.contains("echo first"), "existing session-end item kept")
             t.expect(appended.text.contains("echo other"), "sibling event kept")
-            t.equal(appended.text.components(separatedBy: "\n").filter { $0.contains("- command:") }.count, 3, "three commands")
+            t.expect(appended.text.contains("on_human_input_request"), "human-input event added alongside the sibling")
+            t.equal(appended.text.components(separatedBy: "\n").filter { $0.contains("- command:") }.count, 4, "four commands")
             if let first = appended.text.range(of: "echo first"),
                let ours = appended.text.range(of: "hook-hermes"),
                let other = appended.text.range(of: "echo other") {
@@ -867,11 +1284,94 @@ public enum TestSpec {
             t.expect(moved.changed, "path updated in place")
             t.expect(moved.text.contains("/usr/local/bin/agent-lume hook-hermes"), "new path present")
             t.expect(!moved.text.contains("/opt/agent-lume"), "old path gone")
-            t.equal(moved.text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count, 1, "exactly one hook line")
+            t.equal(moved.text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count, 2, "exactly one hook line per event")
 
             let inline = HermesConfigEditor.apply(text: "hooks: {}\n", binaryPath: bin)
             t.expect(!inline.changed, "inline hooks not rewritten")
             t.isNotNil(inline.skipReason, "inline hooks explains the skip")
+        },
+
+        TestCase("setupHermesTwoEventUpgrade") { t in
+            let bin = "/opt/agent-lume"
+            // A v1.3.3 install plus a foreign agent-enclave `pre_tool_call` approval.
+            let legacy = """
+            model: hermes
+
+            hooks:
+              pre_tool_call:
+                - command: "agent-enclave guard"
+                  timeout: 4
+              on_session_end:
+                - command: "/old/agent-lume hook-hermes"
+                  timeout: 5
+            """
+            let upgraded = HermesConfigEditor.apply(text: legacy, binaryPath: bin)
+            t.expect(upgraded.changed, "the legacy install is upgraded")
+            t.expect(upgraded.text.contains("pre_tool_call:"), "foreign event header survives")
+            t.expect(upgraded.text.contains("agent-enclave guard"), "foreign command survives")
+            t.expect(upgraded.text.contains("/opt/agent-lume hook-hermes"), "our path is refreshed")
+            t.expect(!upgraded.text.contains("/old/agent-lume"), "the stale path is gone")
+            t.expect(upgraded.text.contains("on_human_input_request:"), "the second event is added")
+            t.equal(upgraded.text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count, 2, "one hook per event, no duplicate")
+            t.equal(upgraded.text.components(separatedBy: "\n").filter { $0 == "hooks:" }.count, 1, "one hooks block")
+            t.expect(!HermesConfigEditor.apply(text: upgraded.text, binaryPath: bin).changed, "the upgrade is a fixed point")
+
+            // A command that merely mentions agent-lume is somebody else's hook.
+            let lookalike = """
+            hooks:
+              on_session_end:
+                - command: "echo \"check agent-lume status\""
+                  timeout: 2
+            """
+            let grown = HermesConfigEditor.apply(text: lookalike, binaryPath: bin)
+            t.expect(grown.changed, "our hook is added next to the lookalike")
+            t.expect(grown.text.contains("echo \"check agent-lume status\""), "the lookalike command is untouched")
+            t.equal(grown.text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count, 2, "both events are still wired")
+            let shrunk = HermesConfigEditor.remove(text: grown.text)
+            t.expect(shrunk.text.contains("echo \"check agent-lume status\""), "remove never claims the lookalike")
+            t.expect(!shrunk.text.contains("hook-hermes"), "our hooks are gone")
+
+            // Quoted command lines with trailing YAML `# comments` must still be claimed and removable.
+            let commented = """
+            model: hermes
+            other_section:
+              on_session_end:
+            hooks:
+              on_session_end:
+                - command: "/opt/agent-lume hook-hermes"  # our notifier
+                  timeout: 5
+              on_human_input_request:
+                - command: '/opt/agent-lume hook-hermes' # single-quoted note
+                  timeout: 5
+            """
+            let adopted = HermesConfigEditor.apply(text: commented, binaryPath: bin)
+            t.equal(
+                adopted.text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count,
+                2,
+                "commented quoted hooks are adopted without duplicating"
+            )
+            let cleanedCommented = HermesConfigEditor.remove(text: commented)
+            t.expect(cleanedCommented.changed, "remove deletes commented quoted hooks")
+            t.expect(!cleanedCommented.text.contains("hook-hermes"), "no commented hook survives remove")
+            t.expect(cleanedCommented.text.contains("other_section:\n  on_session_end:"), "empty header outside hooks: survives remove")
+        },
+
+        TestCase("setupHermesCRLFUpgrade") { t in
+            let bin = "/opt/agent-lume"
+            // A config file edited on Windows: every line ends CRLF.
+            let crlf = "model: hermes\r\n\r\nhooks:\r\n  pre_tool_call:\r\n    - command: \"agent-enclave guard\"\r\n  on_session_end:\r\n    - command: \"/old/agent-lume hook-hermes\"\r\n      timeout: 5\r\n"
+            let upgraded = HermesConfigEditor.apply(text: crlf, binaryPath: bin)
+            t.expect(upgraded.changed, "a CRLF install is upgraded")
+            t.equal(upgraded.text.components(separatedBy: "\n").filter { $0 == "hooks:" }.count, 1, "no duplicate hooks block")
+            t.expect(upgraded.text.contains("pre_tool_call:"), "foreign event survives CRLF input")
+            t.expect(upgraded.text.contains("on_human_input_request:"), "the second event is added")
+            t.expect(!upgraded.text.contains("\r"), "the rewritten file uses clean line endings")
+            t.expect(!upgraded.text.contains("/old/agent-lume"), "the stale path is gone")
+            t.expect(!HermesConfigEditor.apply(text: upgraded.text, binaryPath: bin).changed, "the CRLF upgrade is a fixed point")
+
+            let stripped = HermesConfigEditor.remove(text: upgraded.text)
+            t.expect(!stripped.text.contains("hook-hermes"), "our hooks are removed")
+            t.expect(stripped.text.contains("agent-enclave guard"), "the foreign hook survives removal")
         },
 
         TestCase("setupHermesConfigRemoval") { t in
@@ -882,11 +1382,15 @@ public enum TestSpec {
               on_session_end:
                 - command: "/opt/agent-lume hook-hermes"
                   timeout: 5
+              on_human_input_request:
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
             """
             let stripped = HermesConfigEditor.remove(text: installed)
-            t.expect(stripped.changed, "hook removed")
-            t.expect(!stripped.text.contains("hook-hermes"), "command gone")
+            t.expect(stripped.changed, "both hooks removed")
+            t.expect(!stripped.text.contains("hook-hermes"), "commands gone")
             t.expect(!stripped.text.contains("on_session_end"), "empty event dropped")
+            t.expect(!stripped.text.contains("on_human_input_request"), "empty human-input event dropped")
             t.expect(!stripped.text.contains("hooks:"), "empty hooks block dropped")
             t.equal(stripped.text, "model: hermes\n", "file back to its pre-install shape")
             t.expect(!HermesConfigEditor.remove(text: stripped.text).changed, "second remove is a no-op")
@@ -896,17 +1400,66 @@ public enum TestSpec {
               on_session_end:
                 - command: "/opt/agent-lume hook-hermes"
                   timeout: 5
+              on_human_input_request:
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
               other:
                 - command: "echo other"
             """
             let kept = HermesConfigEditor.remove(text: withSibling)
-            t.expect(kept.changed, "hook removed")
+            t.expect(kept.changed, "hooks removed")
             t.expect(!kept.text.contains("on_session_end"), "empty event header dropped")
+            t.expect(!kept.text.contains("on_human_input_request"), "empty human-input header dropped")
             t.expect(kept.text.contains("hooks:"), "hooks block kept for the sibling")
             t.expect(kept.text.contains("echo other"), "sibling preserved")
 
+            // agent-enclave's pre_tool_call must survive byte-for-byte.
+            let withForeign = """
+            hooks:
+              pre_tool_call:
+                - command: "agent-enclave guard"
+                  timeout: 4
+              on_session_end:
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
+              on_human_input_request:
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
+            """
+            let preserved = HermesConfigEditor.remove(text: withForeign)
+            t.expect(!preserved.text.contains("hook-hermes"), "our hooks removed")
+            t.expect(preserved.text.contains("pre_tool_call:"), "foreign event header preserved")
+            t.equal(preserved.text.components(separatedBy: "\n").filter { $0.contains("agent-enclave guard") }.count, 1, "foreign command preserved exactly once")
+            t.expect(preserved.text.contains("timeout: 4"), "foreign timeout preserved")
+            t.expect(preserved.text.contains("hooks:"), "hooks block stays for the foreign event")
+
             let unrelated = "hooks:\n  other:\n    - command: \"echo\"\n"
             t.expect(!HermesConfigEditor.remove(text: unrelated).changed, "unrelated file untouched")
+        },
+
+        TestCase("setupHermesCommentOnlyBlockRemoval") { t in
+            // Removing our only items must not leave `on_session_end:` as a null key
+            // just because the user left a comment inside it.
+            let annotated = """
+            model: hermes
+
+            hooks:
+              # agent-lume
+              on_session_end:
+                # turn finished
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
+              on_human_input_request:
+                - command: "/opt/agent-lume hook-hermes"
+                  timeout: 5
+            """
+            let stripped = HermesConfigEditor.remove(text: annotated)
+            t.expect(!stripped.text.contains("hook-hermes"), "both hooks removed")
+            t.expect(!stripped.text.contains("on_session_end:"), "the comment-only event header is dropped")
+            t.expect(!stripped.text.contains("on_human_input_request:"), "the empty human-input event is dropped")
+            t.expect(!stripped.text.contains("hooks:"), "the comment-only hooks block is dropped")
+            t.equal(stripped.text, "model: hermes\n", "nothing but the original key remains")
+            t.expect(!HermesConfigEditor.remove(text: stripped.text).changed, "second remove is a no-op")
         },
 
         TestCase("setupHermesAllowlistEditor") { t in
@@ -915,8 +1468,9 @@ public enum TestSpec {
             t.expect(fresh.changed, "allowlist created")
             guard let created = jsonObject(fresh.text) else { t.expect(false, "allowlist unreadable"); return }
             let entries = created["approvals"] as? [[String: Any]]
-            t.equal(entries?.count, 1, "one approval")
-            t.equal(entries?.first?["event"] as? String, "on_session_end", "approval event")
+            t.equal(entries?.count, 2, "one approval per event")
+            t.equal(entries?.first?["event"] as? String, "on_session_end", "session-end approval event")
+            t.equal(entries?.last?["event"] as? String, "on_human_input_request", "human-input approval event")
             t.equal(entries?.first?["command"] as? String, "/opt/agent-lume hook-hermes", "approval command")
 
             let existing = """
@@ -933,18 +1487,49 @@ public enum TestSpec {
             guard let root = jsonObject(merged.text) else { t.expect(false, "merged allowlist unreadable"); return }
             t.equal(root["version"] as? Int, 2, "other keys preserved")
             let approvals = root["approvals"] as? [[String: Any]] ?? []
-            t.equal(approvals.count, 2, "no duplicate approval")
+            t.equal(approvals.count, 3, "no duplicate approval, the missing event is added")
             t.equal(approvals.first?["command"] as? String, "/opt/agent-lume hook-hermes", "path refreshed")
-            t.equal(approvals.last?["command"] as? String, "make deploy", "unrelated approval kept")
+            t.expect(approvals.contains { $0["event"] as? String == "on_human_input_request" && $0["command"] as? String == "/opt/agent-lume hook-hermes" }, "human-input approval added")
+            t.expect(approvals.contains { $0["command"] as? String == "make deploy" }, "unrelated approval kept")
             t.expect(!HermesAllowlistEditor.apply(text: merged.text, binaryPath: bin).changed, "idempotent")
 
             let removed = HermesAllowlistEditor.remove(text: merged.text)
-            t.expect(removed.changed, "approval removed")
+            t.expect(removed.changed, "approvals removed")
             guard let after = jsonObject(removed.text) else { t.expect(false, "stripped allowlist unreadable"); return }
             let remaining = after["approvals"] as? [[String: Any]] ?? []
             t.equal(remaining.count, 1, "only the unrelated approval remains")
             t.equal(remaining.first?["command"] as? String, "make deploy", "unrelated approval survives")
             t.expect(!HermesAllowlistEditor.remove(text: removed.text).changed, "second remove is a no-op")
+        },
+
+        TestCase("setupHermesAllowlistTwoEventUpgrade") { t in
+            let bin = "/opt/agent-lume"
+            // v1.3.3 wired only on_session_end; agent-enclave owns pre_tool_call.
+            let legacy = """
+            {
+              "approvals": [
+                { "event": "on_session_end", "command": "/old/agent-lume hook-hermes" },
+                { "event": "pre_tool_call", "command": "agent-enclave guard" }
+              ]
+            }
+            """
+            let upgraded = HermesAllowlistEditor.apply(text: legacy, binaryPath: bin)
+            t.expect(upgraded.changed, "the allowlist is upgraded")
+            guard let root = jsonObject(upgraded.text) else { t.expect(false, "upgraded allowlist unreadable"); return }
+            let approvals = root["approvals"] as? [[String: Any]] ?? []
+            t.equal(approvals.count, 3, "both of ours plus the foreign approval")
+            t.equal(approvals.filter { $0["event"] as? String == "on_session_end" }.count, 1, "no duplicate session-end approval")
+            t.equal(approvals.filter { $0["event"] as? String == "on_human_input_request" && $0["command"] as? String == "/opt/agent-lume hook-hermes" }.count, 1, "human-input approval added")
+            t.expect(approvals.contains { $0["event"] as? String == "pre_tool_call" && $0["command"] as? String == "agent-enclave guard" }, "agent-enclave pre_tool_call preserved")
+            t.expect(!upgraded.text.contains("/old/agent-lume"), "the stale path is gone")
+            t.expect(!HermesAllowlistEditor.apply(text: upgraded.text, binaryPath: bin).changed, "the upgrade is a fixed point")
+
+            let stripped = HermesAllowlistEditor.remove(text: upgraded.text)
+            guard let strippedRoot = jsonObject(stripped.text) else { t.expect(false, "stripped allowlist unreadable"); return }
+            let survivors = strippedRoot["approvals"] as? [[String: Any]] ?? []
+            t.equal(survivors.count, 1, "only the foreign approval survives removal")
+            t.equal(survivors.first?["event"] as? String, "pre_tool_call", "agent-enclave event intact")
+            t.equal(survivors.first?["command"] as? String, "agent-enclave guard", "agent-enclave command intact")
         },
 
         TestCase("setupHermesProfiles") { t in
@@ -965,13 +1550,23 @@ public enum TestSpec {
             for relative in [".hermes/config.yaml", ".hermes/profiles/alpha/config.yaml", ".hermes/profiles/beta/config.yaml"] {
                 let text = readHome(relative, in: home) ?? ""
                 t.expect(text.contains("hook-hermes"), "\(relative) wired")
+                t.expect(text.contains("on_session_end:"), "\(relative) wires session end")
+                t.expect(text.contains("on_human_input_request:"), "\(relative) wires human input")
+                t.equal(text.components(separatedBy: "\n").filter { $0.contains("hook-hermes") }.count, 2, "\(relative) has one hook per event")
                 t.expect(text.contains("model:"), "\(relative) keeps existing keys")
                 t.expect(existsHome(relative + ".bak-agent-lume", in: home), "\(relative) backed up")
             }
             t.equal(readHome(".hermes/config.yaml.bak-agent-lume", in: home), "model: hermes\n", "backup is byte-identical")
-            for relative in [".hermes/shell-hooks-allowlist.json", ".hermes/profiles/alpha/shell-hooks-allowlist.json"] {
+            for relative in [".hermes/shell-hooks-allowlist.json", ".hermes/profiles/alpha/shell-hooks-allowlist.json", ".hermes/profiles/beta/shell-hooks-allowlist.json"] {
                 let text = readHome(relative, in: home) ?? ""
                 t.expect(text.contains("hook-hermes"), "\(relative) approves the hook")
+                let approvals = (jsonObject(text)?["approvals"] as? [[String: Any]]) ?? []
+                t.equal(approvals.count, 2, "\(relative) approves both events")
+                t.equal(
+                    Set(approvals.compactMap { $0["event"] as? String }),
+                    Set(["on_session_end", "on_human_input_request"]),
+                    "\(relative) names both events"
+                )
             }
 
             let again = manager.install(agent: .hermes)
@@ -1321,6 +1916,55 @@ public enum TestSpec {
             t.expect(!FileManager.default.fileExists(atPath: capped.fileURL.path), "clear removes the file")
         },
 
+        TestCase("pendingQueueSleepSafeExpiry") { t in
+            let anchor = ProcessInfo.processInfo.systemUptime
+            let item = PendingAura(
+                agent: "claude",
+                colorHex: "#D97757",
+                colors: ["#D97757"],
+                durationMs: 2200,
+                createdAt: 0,
+                uptimeAtCreatedAt: 100
+            )
+            t.equal(item.ageSeconds(now: 1000, uptime: 150), 50, "the younger uptime clock wins")
+            t.equal(item.ageSeconds(now: 1000, uptime: 5000), 1000, "the younger wall clock wins")
+            t.equal(item.ageSeconds(now: 1000, uptime: 50), 1000, "uptime going backwards (reboot) falls back to the wall clock")
+            let legacy = PendingAura(agent: "claude", colorHex: "#D97757", colors: ["#D97757"], durationMs: 2200, createdAt: 0)
+            t.equal(legacy.ageSeconds(now: 1000, uptime: 50), 1000, "a legacy entry has only the wall clock")
+
+            let dir = makeTempDir("pending-sleep")
+            defer { removeTempDir(dir) }
+            let queue = PendingQueue(directory: dir)
+
+            // Queued before an overnight sleep: the wall clock races ahead but the
+            // machine's uptime says only a minute has passed, so the glow survives.
+            try? queue.record(
+                PendingAura(agent: "approval", colorHex: "#FFD60A", colors: ["#FFD60A"], durationMs: 2400, createdAt: 100, uptimeAtCreatedAt: anchor - 60),
+                maxWaitSeconds: 600,
+                now: 100
+            )
+            t.equal(queue.all(maxWaitSeconds: 600, now: 100_000).count, 1, "an overnight sleep does not expire the glow")
+
+            // A genuine 2-hour-old entry still expires.
+            try? queue.record(
+                PendingAura(agent: "hermes", colorHex: "#0A84FF", colors: ["#0A84FF"], durationMs: 2200, createdAt: 100, uptimeAtCreatedAt: anchor - 7200),
+                maxWaitSeconds: 600,
+                now: 100
+            )
+            let live = queue.all(maxWaitSeconds: 600, now: 100_000)
+            t.equal(live.map { $0.agent }, ["approval"], "the genuinely old entry is pruned")
+
+            // Approval priority is independent of arrival order.
+            try? queue.record(
+                PendingAura(agent: "claude", colorHex: "#D97757", colors: ["#D97757"], durationMs: 2200, createdAt: 900),
+                maxWaitSeconds: 3600,
+                now: 1000
+            )
+            t.equal(queue.top(maxWaitSeconds: 3600, now: 1000)?.agent, "approval", "the older approval still outranks a newer completion")
+            t.equal(queue.takeTopAndClear(maxWaitSeconds: 3600, now: 1000)?.agent, "approval", "replay takes the approval first")
+            t.equal(queue.all(maxWaitSeconds: 3600, now: 1000).count, 0, "the backlog is dropped after replay")
+        },
+
         // MARK: - v1.2: battery floor
 
         TestCase("powerBatteryFloor") { t in
@@ -1412,6 +2056,13 @@ public enum TestSpec {
             t.equal(drained, 0, "the battery floor exits cleanly")
             t.equal(lowBattery.acquires, 0, "nothing is asserted below the floor")
             t.equal(AwakeLeaseStore(directory: dir).activeLeases().count, 0, "the battery floor clears the leases")
+
+            // Stale-holder detection compares the executable basename, case-insensitively.
+            t.expect(AwakeController.isOurProcessPath("/usr/local/bin/agent-lume"), "our binary is recognised")
+            t.expect(AwakeController.isOurProcessPath("/opt/Agent-Lume"), "capitalisation still self-heals")
+            t.expect(!AwakeController.isOurProcessPath("/usr/local/bin/agent-lume-helper"), "a helper is never signalled")
+            t.expect(!AwakeController.isOurProcessPath("/usr/local/bin/my-agent-lume"), "a lookalike is never signalled")
+            t.expect(!AwakeController.isOurProcessPath("/bin/sh"), "an unrelated process is never signalled")
         },
 
         TestCase("awakeRunCommand") { t in
@@ -2501,10 +3152,39 @@ public enum TestSpec {
             t.expect(OverlayEtiquette.shouldReduceMotion(systemReduceMotion: true, environment: ["AGENT_LUME_REDUCE_MOTION": "junk"]), "unrecognised env value falls back to the system")
         },
 
+        TestCase("edgeAuraTimingParity") { t in
+            // The Metal and CoreAnimation paths must play the same clip lengths.
+            t.equal(ScreenEdgeGlowActuator.playbackSeconds(300), 0.3, "a 300 ms glow stays 300 ms")
+            t.equal(ScreenEdgeGlowActuator.playbackSeconds(2200), 2.2, "a 2.2 s glow stays 2.2 s")
+            t.equal(ScreenEdgeGlowActuator.playbackSeconds(0), 0.3, "zero duration clamps to the 300 ms floor")
+            t.equal(ScreenEdgeGlowActuator.playbackSeconds(-50), 0.3, "negative duration clamps to the 300 ms floor")
+            t.equal(ScreenEdgeGlowActuator.fadeSeconds(hold: false), 0.14, "a transient glow dissolves over 140 ms")
+            t.equal(ScreenEdgeGlowActuator.fadeSeconds(hold: true), 0.28, "a hold releases over 280 ms")
+            t.expect(ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: false, lowPowerMode: false), "normal power animates")
+            t.expect(!ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: true, lowPowerMode: false), "Reduce Motion freezes the ribbons")
+            t.expect(!ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: false, lowPowerMode: true), "Low Power Mode freezes the ribbons")
+            t.expect(!ScreenEdgeGlowActuator.shouldAnimate(reduceMotion: true, lowPowerMode: true), "both fallbacks agree")
+        },
+
         TestCase("causticUniformsStride") { t in
             t.equal(MetalAuraLayout.uniformsStride, 176, "CausticUniforms stride matches the MSL layout")
             t.equal(MetalAuraLayout.uniformsStride % 16, 0, "stride is 16-byte aligned")
             t.equal(48 + 8 * 16, 176, "eight float4 colours follow the 48-byte prologue")
+            let source = MetalAuraLayout.causticShaderSource
+            // Every `theta * <literal>` frequency in the caustic shader must be
+            // an integer so the `atan2` branch cut at ±pi (left bezel) stays seamless.
+            let regex = try? NSRegularExpression(pattern: #"theta\s*\*\s*([0-9]+(?:\.[0-9]+)?)"#)
+            let matches = regex?.matches(in: source, range: NSRange(source.startIndex..., in: source)) ?? []
+            t.expect(matches.count >= 5, "shader contains expected theta harmonic terms")
+            for match in matches {
+                if let range = Range(match.range(at: 1), in: source),
+                   let value = Double(source[range]) {
+                    t.expect(
+                        abs(value - value.rounded()) < 1e-6,
+                        "theta harmonic \(source[range]) must be an integer to avoid a left-edge atan2 seam"
+                    )
+                }
+            }
         },
 
         // MARK: - v1.3.1 login self-heal (hermetic)
@@ -2711,8 +3391,8 @@ public enum TestSpec {
 
             let dry = BootRunner(homeDir: home, stateDir: stateDir, binaryPath: binary, dryRun: true)
             let dryReport = dry.run()
-            t.equal(dryReport.healedAgents, [.claude, .antigravity, .codex], "dry run reports the drifted agents")
-            t.equal(dryReport.unchangedAgents, [.hermes], "hermes is already wired")
+            t.equal(dryReport.healedAgents, [.claude, .antigravity, .codex, .hermes], "dry run reports the drifted agents")
+            t.equal(dryReport.unchangedAgents, [], "a Stop-only Hermes install is drifted too")
             t.equal(dryReport.skippedAgents, [], "nothing skipped")
             t.expect(dryReport.cleanedStaleAwakePID, "dry run spots the stale awake.pid")
             t.expect(dryReport.cleanedExpiredAwakeStore, "dry run spots the expired lease store")
@@ -2727,8 +3407,8 @@ public enum TestSpec {
                 return true
             }
             let report = real.run()
-            t.equal(report.healedAgents, [.claude, .antigravity, .codex], "the real run heals the same agents")
-            t.equal(report.unchangedAgents, [.hermes], "hermes stays untouched")
+            t.equal(report.healedAgents, [.claude, .antigravity, .codex, .hermes], "the real run heals the same agents")
+            t.equal(report.unchangedAgents, [], "every agent was drifted")
             t.expect(report.cleanedStaleAwakePID, "stale awake.pid swept")
             t.expect(report.cleanedExpiredAwakeStore, "expired leases cleared")
             t.equal(report.pendingRevisitCount, 1, "the pending glow survives the sweep")
@@ -2739,8 +3419,15 @@ public enum TestSpec {
             t.expect(hooksText.contains("/opt/agent-lume hook-agy"), "hooks.json now points at the absolute binary")
             t.expect(!hooksText.contains("~/.local/bin"), "the tilde path is gone")
             t.expect(hooksText.contains("other-tool"), "foreign hook keys survive the repair")
+            t.expect(hooksText.contains("PreToolUse"), "the repair upgrades to PreToolUse")
+            t.expect(hooksText.contains("ask_question|notify_user|request_user_input"), "the mid-flow matcher is wired")
             t.expect((readHome(".claude/settings.json", in: home) ?? "").contains("notify --agent claude"), "claude Stop hook wired")
+            t.expect((readHome(".claude/settings.json", in: home) ?? "").contains("AskUserQuestion"), "claude mid-flow hook wired")
             t.expect((readHome(".codex/config.toml", in: home) ?? "").contains("notify = ["), "codex notify wired")
+            let hermesConfig = readHome(".hermes/config.yaml", in: home) ?? ""
+            t.expect(hermesConfig.contains("on_human_input_request:"), "the boot upgrade adds Hermes human-input wiring")
+            let allowlist = jsonObject(readHome(".hermes/shell-hooks-allowlist.json", in: home) ?? "")
+            t.equal((allowlist?["approvals"] as? [[String: Any]])?.count, 2, "the boot upgrade approves both Hermes events")
             t.expect(!FileManager.default.fileExists(atPath: pidURL.path), "stale awake.pid removed")
             t.expect(!FileManager.default.fileExists(atPath: store.fileURL.path), "expired lease store removed")
             t.equal(queue.all(maxWaitSeconds: 3600).count, 1, "the pending glow is still queued")

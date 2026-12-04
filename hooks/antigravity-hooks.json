@@ -1,5 +1,17 @@
 {
   "agent-lume": {
+    "PreToolUse": [
+      {
+        "matcher": "ask_question|notify_user|request_user_input",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/agent-lume hook-agy",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "type": "command",

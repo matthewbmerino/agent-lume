@@ -139,6 +139,11 @@ public struct PendingAura: Codable, Equatable {
     public var display: DisplayTarget
     public var priority: Int
     public var createdAt: Double
+    /// `ProcessInfo.systemUptime` when the entry was queued. The wall clock keeps
+    /// running while the Mac sleeps, so without this an 8-hour wait window silently
+    /// expires after a night with the lid closed. Optional so pre-existing queues
+    /// and caller-supplied timestamps keep decoding/behaving as before.
+    public var uptimeAtCreatedAt: Double?
 
     public init(
         agent: String,
@@ -147,7 +152,8 @@ public struct PendingAura: Codable, Equatable {
         durationMs: Int,
         display: DisplayTarget = .all,
         priority: Int? = nil,
-        createdAt: Double = Date().timeIntervalSince1970
+        createdAt: Double = Date().timeIntervalSince1970,
+        uptimeAtCreatedAt: Double? = nil
     ) {
         self.agent = agent
         self.colorHex = colorHex
@@ -156,6 +162,17 @@ public struct PendingAura: Codable, Equatable {
         self.display = display
         self.priority = priority ?? PendingAura.priority(for: agent)
         self.createdAt = createdAt
+        self.uptimeAtCreatedAt = uptimeAtCreatedAt
+    }
+
+    /// Age on whichever clock is younger. A negative uptime delta means the Mac
+    /// rebooted since the entry was written, so the wall clock is all we have.
+    public func ageSeconds(now: Double, uptime: Double = ProcessInfo.processInfo.systemUptime) -> Double {
+        let wallAge = now - createdAt
+        guard let uptimeAtCreatedAt else { return wallAge }
+        let uptimeAge = uptime - uptimeAtCreatedAt
+        guard uptimeAge >= 0 else { return wallAge }
+        return min(wallAge, uptimeAge)
     }
 
     /// Approvals outrank errors, which outrank ordinary completions.
@@ -184,7 +201,7 @@ public struct PendingQueue {
     /// Live entries, highest priority first, newest first within a priority.
     public func all(maxWaitSeconds: Int, now: Double = Date().timeIntervalSince1970) -> [PendingAura] {
         let wait = Double(max(maxWaitSeconds, 0))
-        return PendingQueue.sorted(load().filter { now - $0.createdAt <= wait })
+        return PendingQueue.sorted(load().filter { $0.ageSeconds(now: now) <= wait })
     }
 
     public func top(maxWaitSeconds: Int, now: Double = Date().timeIntervalSince1970) -> PendingAura? {
@@ -193,14 +210,16 @@ public struct PendingQueue {
 
     /// Pops the highest-priority entry and drops the rest of the backlog.
     public func takeTopAndClear(maxWaitSeconds: Int, now: Double = Date().timeIntervalSince1970) -> PendingAura? {
-        let lock = lockQueue()
-        defer { lock?.close() }
+        // Fail closed: without the lock a concurrent record() could reinstate the
+        // backlog we just cleared, replaying a stale glow twice.
+        guard let lock = lockQueue() else { return nil }
+        defer { lock.close() }
 
         guard let top = top(maxWaitSeconds: maxWaitSeconds, now: now) else {
-            clear()
+            clearUnlocked()
             return nil
         }
-        clear()
+        clearUnlocked()
         return top
     }
 
@@ -212,12 +231,12 @@ public struct PendingQueue {
         maxWaitSeconds: Int,
         now: Double = Date().timeIntervalSince1970
     ) throws {
-        let lock = lockQueue()
-        defer { lock?.close() }
+        guard let lock = lockQueue() else { throw CocoaError(.fileLocking) }
+        defer { lock.close() }
 
         let wait = Double(max(maxWaitSeconds, 0))
         let key = Preset.canonicalName(item.agent)
-        let live = load().filter { now - $0.createdAt <= wait }
+        let live = load().filter { $0.ageSeconds(now: now) <= wait }
 
         var items = live.filter { Preset.canonicalName($0.agent) != key }
         // Only one entry per canonical agent: the newer event wins.
@@ -232,16 +251,28 @@ public struct PendingQueue {
     }
 
     public func clear() {
+        let lock = lockQueue()
+        defer { lock?.close() }
+        clearUnlocked()
+    }
+
+    private func clearUnlocked() {
         try? FileManager.default.removeItem(at: fileURL)
     }
 
     // MARK: Storage
 
     /// Short blocking lock around the read-modify-write paths, so two hooks firing at
-    /// the same instant cannot lose or resurrect each other's glow.
+    /// the same instant cannot lose or resurrect each other's glow. Nil when the lock
+    /// cannot be taken at all — callers fail closed rather than racing.
     private func lockQueue() -> FileLockHandle? {
-        let lock = FileLockHandle(url: directory.appendingPathComponent(PendingQueue.lockName))
-        lock?.lockBlocking()
+        guard let lock = FileLockHandle(url: directory.appendingPathComponent(PendingQueue.lockName)) else {
+            return nil
+        }
+        guard lock.lockBlocking() else {
+            lock.close()
+            return nil
+        }
         return lock
     }
 

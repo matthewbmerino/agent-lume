@@ -385,7 +385,9 @@ public struct PulseConfig: Codable, Equatable {
     /// `presets` stays strict so genuine corruption is still reported.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
+        // Every optional key is lenient: one typo drops just that key, never the
+        // whole file. Older configs without these keys take the defaults.
+        version = (try? container.decodeIfPresent(Int.self, forKey: .version)) ?? 1
         presets = try container.decodeIfPresent([String: PresetOverride].self, forKey: .presets) ?? [:]
         mode = try? container.decodeIfPresent(NotificationMode.self, forKey: .mode)
         display = try? container.decodeIfPresent(DisplayTarget.self, forKey: .display)

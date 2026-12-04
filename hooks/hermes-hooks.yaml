@@ -1,7 +1,12 @@
 # Merge this block into ~/.hermes/config.yaml.
 # agent-lume prints {} and exits 0, then draws from a detached child.
+# `on_human_input_request` is observer-only: it fires right before CLI/Gateway
+# approvals, `clarify` questions, sudo prompts and MCP elicitations.
 
 hooks:
   on_session_end:
+    - command: "~/.local/bin/agent-lume hook-hermes"
+      timeout: 5
+  on_human_input_request:
     - command: "~/.local/bin/agent-lume hook-hermes"
       timeout: 5

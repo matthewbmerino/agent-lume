@@ -22,6 +22,18 @@
           }
         ]
       }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "AskUserQuestion",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/agent-lume notify --agent approval --detach",
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

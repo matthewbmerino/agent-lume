@@ -3,6 +3,24 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [1.4.0]
+
+### Added
+
+- **Mid-flow "user needed" alerts across every harness (`Setup.swift`, `HookPayload.swift`, `main.swift`).**
+  - **Antigravity:** `agent-lume setup` (and `boot` self-heal) now wires `PreToolUse` (`ask_question|notify_user|request_user_input`) alongside `Stop`, firing the bright yellow `approval` aura mid-flow and answering `{"decision":"allow"}` on stdout per Antigravity's `PreToolUse` contract.
+  - **Claude Code:** wires `PreToolUse` (`AskUserQuestion`) alongside `Stop` and `Notification` (`permission_prompt|elicitation_dialog`) without grafting onto pure-foreign `PreToolUse` groups.
+  - **Hermes:** wires the unified observer-only `on_human_input_request` hook alongside `on_session_end` across `~/.hermes/config.yaml`, every `~/.hermes/profiles/*/config.yaml`, and `shell-hooks-allowlist.json`—covering CLI & Gateway approvals, `clarify` questions, sudo prompts, and MCP elicitations.
+  - All mid-flow approval alerts break through `calm` mode and queue for `revisit` when you are away.
+
+### Fixed
+
+- **Left-bezel `atan2` shader seam (`MetalAura.swift`).** Replaced the three half-integer angular harmonics (`2.5`, `5.5`, `8.5`) with integer harmonics (`3.0`, `5.0`, `8.0`) so the `±π` wrap along the middle of the left edge is $C^\infty$ seamless, extended the inner early-out fade threshold from `0.16` to `0.22`, and added an integer-harmonic regression test.
+- **Exact `argv[0]` hook ownership (`Setup.swift`).** Replaced substring `contains("agent-lume")` matching across JSON, Hermes YAML (including quoted lines with trailing `# comments`), and Hermes allowlists with shell-aware `argv[0]` basename matching so user wrappers mentioning `agent-lume` are never rewritten or removed. Also normalized CRLF configs and scoped Hermes empty-header cleanup strictly to `hooks:`.
+- **Hook pipe, signal, and stdin hardening (`Runner.swift`).** `Detacher.spawnProcess` now unconditionally routes stdin/stdout/stderr to `FileHandle.nullDevice` so a detached glow can never hold a harness pipe open; `StdInReader` retries `EINTR` and enforces a 1 MiB payload cap; `SignalTrap` ignores `SIGPIPE` and pre-warms `CancelFlag` before installing handlers; `CLIParser` stops interpreting `-h`/`--help` after `--` (`awake -- make -h`).
+- **Overnight sleep `revisit` expiry & locking (`Presence.swift`, `Awake.swift`, `LoginAgent.swift`, `AuraCoordinator.swift`).** `PendingQueue` expiry now uses `min(wallAge, uptimeAge)` so sleeping overnight no longer silently expires queued glows; queue/lease locks fail closed; fixed a `BootRunner` stale-lease self-deadlock (`clearUnlocked()`); battery-floor release clears leases under lock; holder PID checks match binary basename case-insensitively; `cleanStale` reports sweeps truthfully.
+- **Short-duration Metal & CoreAnimation fallback parity (`MetalAura.swift`, `EdgeAura.swift`, `Config.swift`).** Fixed `--duration 300` clamping to 1 s in Metal; windows start at alpha `0` to prevent early-cancel flashes; display-link watchdog stays active during fades; `EdgeAura` now supports 140 ms preemption fade, Low Power Mode degradation, repeating `--hold` ribbons, and clean `NSWindow` teardown; `ConfigLoader` decodes `version` leniently so a single typo never discards presets or mode.
+
 ## [1.3.3]
 
 ### Fixed

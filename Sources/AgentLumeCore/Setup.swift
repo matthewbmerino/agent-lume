@@ -162,6 +162,158 @@ public enum SetupCommand {
     public static func codexScript(_ binaryPath: String) -> String {
         "exec \"\(binaryPath)\" notify --agent codex --detach"
     }
+
+    // MARK: ownership
+
+    /// Basename every agent-lume hook command must resolve to.
+    public static let binaryName = "agent-lume"
+
+    /// Splits a hook command line the way `/bin/sh` would for the simple cases
+    /// hooks use: single/double quotes (including `'\''`), backslash escapes,
+    /// `exec`, `/usr/bin/env` and leading `KEY=VALUE` assignments. A trailing
+    /// unquoted `# comment` is dropped so hand-edited YAML stays claimable.
+    /// Returns nil when the line has an unterminated quote.
+    public static func argumentVector(_ raw: String) -> [String]? {
+        var characters = Array(raw)
+        // Drop a trailing YAML/shell comment that starts outside quotes.
+        var cut = characters.count
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var index = 0
+        while index < characters.count {
+            let character = characters[index]
+            if escaped { escaped = false; index += 1; continue }
+            switch character {
+            case "\\" where !inSingle:
+                escaped = true
+            case "'" where !inDouble:
+                inSingle.toggle()
+            case "\"" where !inSingle:
+                inDouble.toggle()
+            case "#" where !inSingle && !inDouble:
+                if index == 0 || characters[index - 1] == " " || characters[index - 1] == "\t" {
+                    cut = index
+                    index = characters.count
+                    continue
+                }
+            default:
+                break
+            }
+            index += 1
+        }
+        characters = Array(characters[..<cut])
+
+        var tokens: [String] = []
+        var current = ""
+        var hasToken = false
+        inSingle = false
+        inDouble = false
+        escaped = false
+        for character in characters {
+            if escaped {
+                current.append(character)
+                hasToken = true
+                escaped = false
+                continue
+            }
+            if inSingle {
+                if character == "'" { inSingle = false } else { current.append(character); hasToken = true }
+                continue
+            }
+            if inDouble {
+                switch character {
+                case "\"": inDouble = false
+                case "\\": escaped = true
+                default: current.append(character); hasToken = true
+                }
+                continue
+            }
+            switch character {
+            case " ", "\t", "\n":
+                if hasToken { tokens.append(current); current = ""; hasToken = false }
+            case "'": inSingle = true; hasToken = true
+            case "\"": inDouble = true; hasToken = true
+            case "\\": escaped = true; hasToken = true
+            default: current.append(character); hasToken = true
+            }
+        }
+        if escaped || inSingle || inDouble { return nil }
+        if hasToken { tokens.append(current) }
+        return tokens
+    }
+
+    private static func isAssignment(_ token: String) -> Bool {
+        guard let equals = token.firstIndex(of: "="), equals != token.startIndex else { return false }
+        let name = token[..<equals]
+        guard let first = name.first, first.isLetter || first == "_" else { return false }
+        return name.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" }
+    }
+
+    private static func bareName(_ path: String) -> String {
+        path.split(separator: "/").last.map(String.init) ?? path
+    }
+
+    /// True only when the *program* a hook command runs is an agent-lume binary.
+    ///
+    /// Deliberately exact: a wrapper that merely mentions agent-lume in its
+    /// arguments (`echo "check agent-lume status"`), a lookalike binary
+    /// (`my-agent-lume`), or a foreign shell script is never claimed, so setup
+    /// can never rewrite or delete somebody else's hook.
+    public static func isOurCommandString(_ raw: String) -> Bool {
+        guard let argv = resolvedCommandArgv(raw),
+              let program = argv.first,
+              !program.isEmpty else { return false }
+        return SetupCommand.bareName(program) == SetupCommand.binaryName
+    }
+
+    /// True when the command runs agent-lume with `expectedArguments` as its
+    /// leading sub-command (`["hook-hermes"]`).
+    public static func isOurCommandString(_ raw: String, running expectedArguments: [String]) -> Bool {
+        guard let argv = resolvedCommandArgv(raw),
+              let program = argv.first,
+              bareName(program) == SetupCommand.binaryName else { return false }
+        return Array(argv.dropFirst().prefix(expectedArguments.count)) == expectedArguments
+    }
+
+    private static let envOptionsWithArgument: Set<String> = [
+        "-u", "--unset", "-C", "--chdir", "-P", "-S", "--split-string",
+    ]
+
+    /// Peels leading `KEY=VALUE` assignments, `exec`, and `/usr/bin/env` (with
+    /// option-argument handling) so callers inspect the real executed command.
+    private static func resolvedCommandArgv(_ raw: String) -> [String]? {
+        guard var argv = argumentVector(raw) else { return nil }
+        while let first = argv.first, isAssignment(first) && argv.count > 1 {
+            argv.removeFirst()
+        }
+        if let first = argv.first, bareName(first) == "exec" {
+            argv.removeFirst()
+            while let next = argv.first, isAssignment(next) && argv.count > 1 {
+                argv.removeFirst()
+            }
+        }
+        if let first = argv.first, bareName(first) == "env" {
+            argv.removeFirst()
+            while let next = argv.first {
+                if next == "--" {
+                    argv.removeFirst()
+                    break
+                }
+                if envOptionsWithArgument.contains(next) {
+                    argv.removeFirst()
+                    if !argv.isEmpty { argv.removeFirst() }
+                    continue
+                }
+                if next.hasPrefix("-") || isAssignment(next) {
+                    argv.removeFirst()
+                    continue
+                }
+                break
+            }
+        }
+        return argv
+    }
 }
 
 // MARK: - Text helpers
@@ -171,7 +323,10 @@ enum SetupText {
         guard !text.isEmpty else { return [] }
         var parts = text.components(separatedBy: "\n")
         if parts.last == "" { parts.removeLast() }
-        return parts
+        // A config edited on Windows arrives with CRLF. Normalise here so the
+        // YAML/TOML key predicates see `hooks:` and not `hooks:\r`, and so an
+        // edit never leaves the file with mixed line endings.
+        return parts.map { $0.hasSuffix("\r") ? String($0.dropLast()) : $0 }
     }
 
     static func join(_ lines: [String]) -> String {
@@ -289,9 +444,12 @@ enum SetupJSON {
         return text
     }
 
+    /// A hook entry belongs to us only when the program it runs is an
+    /// agent-lume binary; a foreign command that merely mentions the name is
+    /// left untouched.
     static func isOurCommand(_ entry: [String: Any]) -> Bool {
         guard let command = entry["command"] as? String else { return false }
-        return command.contains("agent-lume")
+        return SetupCommand.isOurCommandString(command)
     }
 }
 
@@ -299,6 +457,9 @@ enum SetupJSON {
 
 public enum ClaudeSettingsEditor {
     public static let notificationMatcher = "permission_prompt|elicitation_dialog"
+    /// Claude Code's mid-flow question tool. Firing the bright yellow aura here
+    /// matches Antigravity's `ask_question` and Hermes's `clarify`.
+    public static let preToolMatcher = "AskUserQuestion"
 
     public static func apply(text: String?, binaryPath: String) -> SetupEdit {
         let original = text ?? ""
@@ -321,25 +482,21 @@ public enum ClaudeSettingsEditor {
             hooks = dict
         }
 
-        guard let stop = groups(hooks["Stop"]) else {
-            return .skip("existing Stop hooks are not in the expected shape — merge hooks/claude-code-hooks.json manually")
-        }
-        guard let stopMerged = mergeGroups(stop, command: SetupCommand.claudeStop(binaryPath), matcher: nil) else {
-            return .skip("existing Stop hooks are not in the expected shape — merge hooks/claude-code-hooks.json manually")
-        }
-        hooks["Stop"] = stopMerged
+        let targets: [(key: String, command: String, matcher: String?)] = [
+            ("Stop", SetupCommand.claudeStop(binaryPath), nil),
+            ("Notification", SetupCommand.claudeApproval(binaryPath), notificationMatcher),
+            ("PreToolUse", SetupCommand.claudeApproval(binaryPath), preToolMatcher),
+        ]
 
-        guard let notification = groups(hooks["Notification"]) else {
-            return .skip("existing Notification hooks are not in the expected shape — merge hooks/claude-code-hooks.json manually")
+        for target in targets {
+            guard let groups = groups(hooks[target.key]) else {
+                return .skip("existing \(target.key) hooks are not in the expected shape — merge hooks/claude-code-hooks.json manually")
+            }
+            guard let merged = mergeGroups(groups, command: target.command, matcher: target.matcher) else {
+                return .skip("existing \(target.key) hooks are not in the expected shape — merge hooks/claude-code-hooks.json manually")
+            }
+            hooks[target.key] = merged
         }
-        guard let notificationMerged = mergeGroups(
-            notification,
-            command: SetupCommand.claudeApproval(binaryPath),
-            matcher: notificationMatcher
-        ) else {
-            return .skip("existing Notification hooks are not in the expected shape — merge hooks/claude-code-hooks.json manually")
-        }
-        hooks["Notification"] = notificationMerged
 
         root["hooks"] = hooks
 
@@ -361,7 +518,7 @@ public enum ClaudeSettingsEditor {
         let before = SetupJSON.canonical(root)
         guard var hooks = root["hooks"] as? [String: Any] else { return .noChange(original) }
 
-        for key in ["Stop", "Notification"] {
+        for key in ["Stop", "Notification", "PreToolUse"] {
             guard let raw = hooks[key] as? [Any] else { continue }
             var survivors: [[String: Any]] = []
             for case let group as [String: Any] in raw {
@@ -422,6 +579,12 @@ public enum ClaudeSettingsEditor {
 
     /// Ensures exactly one agent-lume entry lives in the target group(s) and
     /// keeps every non-agent-lume hook byte-for-byte where it was.
+    ///
+    /// A pure-foreign group is never grafted onto: a user's own
+    /// `PreToolUse(AskUserQuestion)` group may carry `onFailure: "block"` or
+    /// foreign hooks, and adding a second command there would change its
+    /// meaning. We only grow a group that already holds an agent-lume entry;
+    /// otherwise our entry goes in its own sibling group.
     private static func mergeGroups(_ groups: [[String: Any]], command: String, matcher: String?) -> [[String: Any]]? {
         var result: [[String: Any]] = []
         var placed = false
@@ -440,20 +603,26 @@ public enum ClaudeSettingsEditor {
             }
 
             var kept: [[String: Any]] = []
+            var ownedHere = false
             for entry in entries {
                 guard SetupJSON.isOurCommand(entry) else {
                     kept.append(entry)
                     continue
                 }
+                ownedHere = true
                 if isTarget && !placed {
                     kept.append(canonicalEntry(command, merging: entry))
                     placed = true
                 }
                 // Duplicate or misplaced agent-lume entries are dropped.
             }
-            if isTarget && !placed {
+            if isTarget && ownedHere && !placed {
                 kept.append(canonicalEntry(command))
                 placed = true
+            }
+            if ownedHere && kept.isEmpty {
+                // The group held only our entry and it moved: drop the husk.
+                continue
             }
             if updated["hooks"] != nil || !kept.isEmpty {
                 updated["hooks"] = kept
@@ -473,6 +642,9 @@ public enum ClaudeSettingsEditor {
 // MARK: - Antigravity
 
 public enum AntigravityHooksEditor {
+    /// Tools that mean "the user is needed right now" in Antigravity.
+    public static let preToolMatcher = "ask_question|notify_user|request_user_input"
+
     public static func apply(text: String?, binaryPath: String) -> SetupEdit {
         let original = text ?? ""
         var root: [String: Any]
@@ -486,11 +658,26 @@ public enum AntigravityHooksEditor {
         }
         let before = SetupJSON.canonical(root)
 
+        let command = SetupCommand.antigravity(binaryPath)
+        // Rewritten wholesale so an older Stop-only block upgrades cleanly and a
+        // second run is a byte-identical no-op.
         root["agent-lume"] = [
+            "PreToolUse": [
+                [
+                    "matcher": preToolMatcher,
+                    "hooks": [
+                        [
+                            "type": "command",
+                            "command": command,
+                            "timeout": 5,
+                        ],
+                    ],
+                ],
+            ],
             "Stop": [
                 [
                     "type": "command",
-                    "command": SetupCommand.antigravity(binaryPath),
+                    "command": command,
                     "timeout": 5,
                 ],
             ],
@@ -524,6 +711,12 @@ public enum AntigravityHooksEditor {
 public enum CodexConfigEditor {
     public static let marker = "agent-lume"
 
+    /// Our own notify line always carries the Codex sub-command; a foreign
+    /// `notify` array that merely mentions the binary name is never claimed.
+    static func isOurLine(_ line: String) -> Bool {
+        line.contains(marker) && line.contains("--agent codex --detach")
+    }
+
     public static func canonicalLine(binaryPath: String) -> String {
         let script = "exec \"\(tomlEscape(binaryPath))\" notify --agent codex --detach"
         return "notify = [\"/bin/sh\", \"-c\", \"\(tomlEscape(script))\"]"
@@ -536,7 +729,7 @@ public enum CodexConfigEditor {
 
         if let found = topLevelNotify(lines) {
             let existing = lines[found].joined(separator: "\n")
-            if existing.contains(marker) {
+            if isOurLine(existing) {
                 if existing == canonical { return .noChange(original) }
                 lines.replaceSubrange(found, with: [canonical])
                 return .update(SetupText.join(lines))
@@ -569,7 +762,7 @@ public enum CodexConfigEditor {
         var lines = SetupText.lines(original)
         guard let found = topLevelNotify(lines) else { return .noChange(original) }
         let existing = lines[found].joined(separator: "\n")
-        guard existing.contains(marker) else { return .noChange(original) }
+        guard isOurLine(existing) else { return .noChange(original) }
         lines.removeSubrange(found)
         return .update(SetupText.join(SetupText.collapseBlanks(lines)))
     }
@@ -643,33 +836,25 @@ public enum HermesConfigEditor {
         "\(SetupCommand.shell(binaryPath)) \(commandToken)"
     }
 
+    /// Both Hermes events agent-lume wires: turn completion, and the unified
+    /// mid-flow "a human is needed" hook (approvals, `clarify`, sudo prompts and
+    /// MCP elicitations). The latter is observer-only, so it can never block.
+    public static let events = ["on_session_end", "on_human_input_request"]
+
     public static func apply(text: String?, binaryPath: String) -> SetupEdit {
         let original = text ?? ""
         let canonical = command(binaryPath: binaryPath)
         var lines = SetupText.lines(original)
 
-        let ours = lines.indices.filter { isOurCommandLine(lines[$0]) }
-        if let first = ours.first {
-            var changed = false
-            for index in ours.dropFirst().reversed() {
-                lines.remove(at: index)
-                changed = true
-            }
-            if commandValue(lines[first]) != canonical {
-                lines[first] = replacingCommandValue(lines[first], with: canonical)
-                changed = true
-            }
-            return changed ? .update(SetupText.join(lines)) : .noChange(original)
-        }
-
-        let itemHeader = "on_session_end:"
         guard let hooks = topLevelKey(lines, "hooks") else {
             var block: [String] = []
             if !lines.isEmpty && !SetupText.isBlank(lines[lines.count - 1]) { block.append("") }
             block.append("hooks:")
-            block.append("  \(itemHeader)")
-            block.append("    - command: \(yamlQuote(canonical))")
-            block.append("      timeout: 5")
+            for event in events {
+                block.append(SetupText.spaces(2) + event + ":")
+                block.append(SetupText.spaces(4) + "- command: " + yamlQuote(canonical))
+                block.append(SetupText.spaces(6) + "timeout: 5")
+            }
             lines.append(contentsOf: block)
             return .update(SetupText.join(lines))
         }
@@ -679,88 +864,229 @@ public enum HermesConfigEditor {
         }
 
         let childIndent = SetupText.childIndent(lines, after: hooks) ?? 2
+        var changed = false
 
-        if let sessionEnd = directChild(lines, after: hooks, key: "on_session_end", indent: childIndent) {
-            if SetupText.inlineValue(lines[sessionEnd], "on_session_end") != nil {
-                return .skip("existing on_session_end: is not a list — merge hooks/hermes-hooks.yaml manually")
+        for event in events {
+            if let reason = ensureEvent(&lines, childIndent: childIndent, event: event, canonical: canonical, changed: &changed) {
+                return .skip(reason)
             }
-            let end = SetupText.blockEnd(lines, header: sessionEnd, indent: childIndent)
-            var itemIndent = childIndent + 2
-            if end > sessionEnd {
-                for index in (sessionEnd + 1)...end where !SetupText.isBlank(lines[index]) {
-                    itemIndent = SetupText.indent(lines[index])
-                    break
-                }
-            }
-            let block = [
-                SetupText.spaces(itemIndent) + "- command: \(yamlQuote(canonical))",
-                SetupText.spaces(itemIndent + 2) + "timeout: 5",
-            ]
-            lines.insert(contentsOf: block, at: end + 1)
-            return .update(SetupText.join(lines))
         }
 
-        let block = [
-            SetupText.spaces(childIndent) + itemHeader,
-            SetupText.spaces(childIndent + 2) + "- command: \(yamlQuote(canonical))",
-            SetupText.spaces(childIndent + 4) + "timeout: 5",
-        ]
-        lines.insert(contentsOf: block, at: hooks + 1)
-        return .update(SetupText.join(lines))
+        // Anything of ours left outside the two events (an older layout, a
+        // hand-merged copy) is a duplicate: drop it so exactly one item per
+        // event survives.
+        if let hooks = topLevelKey(lines, "hooks") {
+            var protected = IndexSet()
+            for event in events {
+                guard let header = directChild(lines, after: hooks, key: event, indent: childIndent) else { continue }
+                let end = SetupText.blockEnd(lines, header: header, indent: childIndent)
+                if end >= header { protected.insert(integersIn: header...end) }
+            }
+            for index in stride(from: lines.count - 1, through: 0, by: -1) {
+                guard !protected.contains(index), isOurCommandLine(lines[index]) else { continue }
+                removeItem(at: index, from: &lines)
+                changed = true
+            }
+        }
+
+        return changed ? .update(SetupText.join(lines)) : .noChange(original)
     }
 
     public static func remove(text: String?) -> SetupEdit {
         let original = text ?? ""
         var lines = SetupText.lines(original)
-        let ours = lines.indices.filter { isOurCommandLine(lines[$0]) }.sorted(by: >)
-        guard !ours.isEmpty else { return .noChange(original) }
+        var changed = false
 
-        for index in ours {
-            let dashIndent = SetupText.indent(lines[index])
-            lines.remove(at: index)
-            if index < lines.count {
-                let text = SetupText.trimmed(lines[index])
-                if text.hasPrefix("timeout:") && SetupText.indent(lines[index]) > dashIndent {
-                    lines.remove(at: index)
+        for index in stride(from: lines.count - 1, through: 0, by: -1) where isOurCommandLine(lines[index]) {
+            removeItem(at: index, from: &lines)
+            changed = true
+        }
+        guard changed else { return .noChange(original) }
+
+        // Drop an event header inside `hooks:` that lost its last item, then an
+        // empty hooks block. Scoped to `hooks:` so an unrelated nested section
+        // elsewhere in the file is never touched.
+        if let hooks = topLevelKey(lines, "hooks"),
+           let childIndent = SetupText.childIndent(lines, after: hooks) {
+            for event in events {
+                guard let header = directChild(lines, after: hooks, key: event, indent: childIndent) else {
+                    continue
+                }
+                let end = SetupText.blockEnd(lines, header: header, indent: childIndent)
+                var hasContent = false
+                if end > header {
+                    for index in (header + 1)...end where !SetupText.isBlank(lines[index]) && !SetupText.isComment(lines[index]) {
+                        hasContent = true
+                        break
+                    }
+                }
+                if !hasContent {
+                    lines.removeSubrange(header...end)
                 }
             }
         }
 
-        if let header = lines.firstIndex(where: { SetupText.isKey($0, "on_session_end") }) {
-            let indent = SetupText.indent(lines[header])
-            if SetupText.blockEnd(lines, header: header, indent: indent) == header {
-                lines.remove(at: header)
-            }
-        }
-
         if let header = lines.firstIndex(where: { SetupText.indent($0) == 0 && SetupText.isKey($0, "hooks") }) {
-            if SetupText.blockEnd(lines, header: header, indent: 0) == header {
-                lines.remove(at: header)
+            let end = SetupText.blockEnd(lines, header: header, indent: 0)
+            var hasContent = false
+            if end > header {
+                for index in (header + 1)...end where !SetupText.isBlank(lines[index]) && !SetupText.isComment(lines[index]) {
+                    hasContent = true
+                    break
+                }
+            }
+            if !hasContent {
+                lines.removeSubrange(header...end)
             }
         }
 
         return .update(SetupText.join(SetupText.collapseBlanks(lines)))
     }
 
+    /// Ensures `event:` carries exactly one canonical agent-lume item. Returns a
+    /// skip reason when the existing shape cannot be edited safely.
+    private static func ensureEvent(
+        _ lines: inout [String],
+        childIndent: Int,
+        event: String,
+        canonical: String,
+        changed: inout Bool
+    ) -> String? {
+        guard let hooks = topLevelKey(lines, "hooks") else { return nil }
+
+        guard let header = directChild(lines, after: hooks, key: event, indent: childIndent) else {
+            let end = SetupText.blockEnd(lines, header: hooks, indent: 0)
+            let block = [
+                SetupText.spaces(childIndent) + event + ":",
+                SetupText.spaces(childIndent + 2) + "- command: " + yamlQuote(canonical),
+                SetupText.spaces(childIndent + 4) + "timeout: 5",
+            ]
+            lines.insert(contentsOf: block, at: end + 1)
+            changed = true
+            return nil
+        }
+
+        if SetupText.inlineValue(lines[header], event) != nil {
+            return "existing \(event): is not a list — merge hooks/hermes-hooks.yaml manually"
+        }
+
+        let end = SetupText.blockEnd(lines, header: header, indent: childIndent)
+        var itemIndent = childIndent + 2
+        var ours: [Int] = []
+        if end > header {
+            var sawItem = false
+            for index in (header + 1)...end {
+                guard !SetupText.isBlank(lines[index]) else { continue }
+                if !sawItem {
+                    itemIndent = SetupText.indent(lines[index])
+                    sawItem = true
+                }
+                if isOurCommandLine(lines[index]) { ours.append(index) }
+            }
+        }
+
+        if let first = ours.first {
+            for index in ours.dropFirst().reversed() {
+                removeItem(at: index, from: &lines)
+                changed = true
+            }
+            if commandValue(lines[first]) != canonical {
+                lines[first] = replacingCommandValue(lines[first], with: canonical)
+                changed = true
+            }
+            return nil
+        }
+
+        let block = [
+            SetupText.spaces(itemIndent) + "- command: " + yamlQuote(canonical),
+            SetupText.spaces(itemIndent + 2) + "timeout: 5",
+        ]
+        lines.insert(contentsOf: block, at: end + 1)
+        changed = true
+        return nil
+    }
+
+    /// Removes one YAML list item (the `- command:` line and its indented
+    /// properties). Indices above `index` shift down by one or two.
+    private static func removeItem(at index: Int, from lines: inout [String]) {
+        guard lines.indices.contains(index) else { return }
+        let dashIndent = SetupText.indent(lines[index])
+        lines.remove(at: index)
+        if index < lines.count {
+            let text = SetupText.trimmed(lines[index])
+            if text.hasPrefix("timeout:") && SetupText.indent(lines[index]) > dashIndent {
+                lines.remove(at: index)
+            }
+        }
+    }
+
     // MARK: line predicates
 
     static func isOurCommandLine(_ line: String) -> Bool {
-        let text = SetupText.trimmed(line)
-        let isCommand = text.hasPrefix("- command:") || text.hasPrefix("command:")
-        return isCommand && text.contains("agent-lume")
+        // Unwrap the YAML quotes first: they wrap the *whole* shell command, so
+        // feeding them to the shell tokenizer would swallow the arguments.
+        let raw = commandValue(line)
+        guard !raw.isEmpty else { return false }
+        return SetupCommand.isOurCommandString(raw, running: [commandToken])
     }
 
     static func commandValue(_ line: String) -> String {
         var text = SetupText.trimmed(line)
         if text.hasPrefix("- ") { text = String(text.dropFirst(2)) }
         guard text.hasPrefix("command:") else { return "" }
-        var value = String(text.dropFirst("command:".count)).trimmingCharacters(in: .whitespaces)
+        let raw = String(text.dropFirst("command:".count)).trimmingCharacters(in: .whitespaces)
+        var value = stripTrailingYAMLComment(raw).trimmingCharacters(in: .whitespaces)
         if value.count >= 2, value.hasPrefix("\""), value.hasSuffix("\"") {
             value = String(value.dropFirst().dropLast())
                 .replacingOccurrences(of: "\\\"", with: "\"")
                 .replacingOccurrences(of: "\\\\", with: "\\")
         } else if value.count >= 2, value.hasPrefix("'"), value.hasSuffix("'") {
             value = String(value.dropFirst().dropLast())
+                .replacingOccurrences(of: "''", with: "'")
+        }
+        return value
+    }
+
+    /// Strips an unquoted YAML `# comment` (preceded by whitespace) so quoted
+    /// command lines with hand-written annotations unwrap cleanly.
+    static func stripTrailingYAMLComment(_ value: String) -> String {
+        let chars = Array(value)
+        var inSingle = false
+        var inDouble = false
+        var escaped = false
+        var index = 0
+        while index < chars.count {
+            let ch = chars[index]
+            if inDouble {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inDouble = false
+                }
+                index += 1
+                continue
+            }
+            if inSingle {
+                if ch == "'" {
+                    if index + 1 < chars.count, chars[index + 1] == "'" {
+                        index += 2
+                        continue
+                    }
+                    inSingle = false
+                }
+                index += 1
+                continue
+            }
+            if ch == "\"" {
+                inDouble = true
+            } else if ch == "'" {
+                inSingle = true
+            } else if ch == "#", index == 0 || chars[index - 1] == " " || chars[index - 1] == "\t" {
+                return String(chars[..<index])
+            }
+            index += 1
         }
         return value
     }
@@ -825,23 +1151,27 @@ public enum HermesAllowlistEditor {
         }
 
         let command = SetupCommand.hermes(binaryPath)
-        var placed = false
+        let events = HermesConfigEditor.events
+        var placed = Set<String>()
         var merged: [[String: Any]] = []
         for entry in approvals {
             guard isOurs(entry) else {
                 merged.append(entry)
                 continue
             }
-            if !placed {
-                var updated = entry
-                updated["event"] = "on_session_end"
-                updated["command"] = command
-                merged.append(updated)
-                placed = true
-            }
+            // Keep one entry per event, re-pointed at this binary. An unknown
+            // event on an entry of ours falls back to the first event.
+            let declared = (entry["event"] as? String)?.trimmingCharacters(in: .whitespaces).lowercased()
+            let event = declared.flatMap { events.contains($0) ? $0 : nil } ?? events.first
+            guard let event, !placed.contains(event) else { continue }
+            var updated = entry
+            updated["event"] = event
+            updated["command"] = command
+            merged.append(updated)
+            placed.insert(event)
         }
-        if !placed {
-            merged.append(["event": "on_session_end", "command": command])
+        for event in events where !placed.contains(event) {
+            merged.append(["event": event, "command": command])
         }
         root["approvals"] = merged
 
@@ -873,7 +1203,7 @@ public enum HermesAllowlistEditor {
 
     static func isOurs(_ entry: [String: Any]) -> Bool {
         guard let command = entry["command"] as? String else { return false }
-        return command.contains("agent-lume") && command.contains(HermesConfigEditor.commandToken)
+        return SetupCommand.isOurCommandString(command, running: [HermesConfigEditor.commandToken])
     }
 }
 

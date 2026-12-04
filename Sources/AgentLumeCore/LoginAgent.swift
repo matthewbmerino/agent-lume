@@ -270,10 +270,11 @@ public struct BootRunner {
 
         // `awake start` serialises on awake-leases.lock, not awake.lock, so hold
         // both while re-reading and sweeping: an upsert landing in this window
-        // must never have its live lease deleted underneath it.
-        let storeLock = FileLockHandle(url: stateDir.appendingPathComponent(AwakeLeaseStore.lockName))
-        _ = storeLock?.lockBlocking()
-        defer { storeLock?.close() }
+        // must never have its live lease deleted underneath it. Failing to take
+        // the store lock means somebody is mutating it — leave everything alone.
+        guard let storeLock = FileLockHandle(url: stateDir.appendingPathComponent(AwakeLeaseStore.lockName)),
+              storeLock.lockBlocking() else { return }
+        defer { storeLock.close() }
 
         // Re-read under the locks: a lease may have been upserted between the
         // probe above and here, and a live one must survive.
@@ -291,7 +292,7 @@ public struct BootRunner {
             }
         }
         if storeIsExpired {
-            store.clear()
+            store.clearUnlocked()
             report.cleanedExpiredAwakeStore = true
         }
     }

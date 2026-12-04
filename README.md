@@ -60,15 +60,15 @@ Approvals (`approval` yellow) always break through in both modes so a prompt nev
 
 Prefer to wire the hooks yourself? Each file in [`hooks/`](hooks) is safe to merge by hand:
 
-**Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `~/.gemini/config/hooks.json`.
+**Antigravity**: merge [`hooks/antigravity-hooks.json`](hooks/antigravity-hooks.json) into `~/.gemini/config/hooks.json`. It wires `PreToolUse` (`ask_question|notify_user|request_user_input`) and `Stop`.
 
-**Claude Code**: merge [`hooks/claude-code-hooks.json`](hooks/claude-code-hooks.json) into `~/.claude/settings.json`.
+**Claude Code**: merge [`hooks/claude-code-hooks.json`](hooks/claude-code-hooks.json) into `~/.claude/settings.json`. It wires `Stop`, `Notification`, and `PreToolUse` (`AskUserQuestion`).
 
 **Codex**: merge [`hooks/codex-hooks.toml`](hooks/codex-hooks.toml) into `~/.codex/config.toml`.
 
-**Hermes**: merge [`hooks/hermes-hooks.yaml`](hooks/hermes-hooks.yaml) into `~/.hermes/config.yaml`.
+**Hermes**: merge [`hooks/hermes-hooks.yaml`](hooks/hermes-hooks.yaml) into `~/.hermes/config.yaml`. It wires `on_session_end` and the observer-only `on_human_input_request` (approvals, `clarify`, sudo prompts, MCP elicitations).
 
-Each hook calls `--detach`, prints `{}` to stdout and exits 0, so it never holds up the agent.
+Each hook answers on stdout and exits 0 immediately; Antigravity's `PreToolUse` gets `{"decision":"allow"}`, every other event gets `{}`, and any glow is drawn by a detached child, so the agent is never held up. Mid-flow questions in every harness fire the `approval` glow, which breaks through `calm` mode.
 
 ## Use
 
@@ -163,7 +163,7 @@ Configs written by v1.1.0 keep working untouched.
 
 ```bash
 ./scripts/build.sh             # dist/agent-lume
-./scripts/test.sh              # 77 cases, 1078 assertions
+./scripts/test.sh              # 93 cases, 1326 assertions
 python3 Tools/make_assets.py   # rebuild README assets
 ```
 
