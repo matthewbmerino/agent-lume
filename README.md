@@ -1,8 +1,8 @@
 # agent-lume
 
-A glow around the edge of your screen, camera notch, active window, or cursor when an AI agent finishes, needs approval, or fails.
+A quiet signal for deep work. Designed like the lume on a dial: native macOS light that speaks only when an AI agent finishes, waits on you, or needs attention — silent, peripheral, and gone the moment you've seen it.
 
-Native Swift. No dependencies, no network, no telemetry. Built for macOS: curves around the MacBook notch (or hugs the notch itself), taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, adapts to Light and Dark Mode, pairs with subtle Force Touch trackpad haptics, defers during full-screen presentations, stays invisible on screen shares, and respects Reduce Motion.
+Native Swift. No dependencies, no network, no telemetry. Curves around the MacBook notch (or hugs the notch itself), taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, adapts to Light and Dark Mode, pairs with subtle Force Touch trackpad haptics, defers during full-screen presentations, stays invisible on screen shares, and respects Reduce Motion.
 
 ![Four views of agent-lume: Screen edge (Antigravity), Camera notch, Active window (Hermes), and Light Mode](assets/hero.png)
 

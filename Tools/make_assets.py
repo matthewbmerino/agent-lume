@@ -433,8 +433,8 @@ def make_og_image(frames_dir: Path, out_path: Path) -> None:
     nd.text((og_w // 2, 344), "agent-lume", font=font(76, "Semibold"), fill=(248, 250, 255), anchor="mm")
     nd.text(
         (og_w // 2, 424),
-        "A glow when your agent finishes, needs approval, or fails.",
-        font=font(28, "Regular"),
+        "A quiet signal for deep work.",
+        font=font(30, "Regular"),
         fill=(168, 176, 190),
         anchor="mm",
     )
