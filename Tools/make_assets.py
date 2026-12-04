@@ -383,6 +383,12 @@ def main() -> None:
     parser.add_argument("--binary", default=str(ROOT / "dist" / "agent-lume"))
     parser.add_argument("--keep-frames", action="store_true")
     parser.add_argument("--sheet-only", action="store_true")
+    parser.add_argument(
+        "--caption",
+        action="store_true",
+        help="burn the preset caption + wordmark into the video frames (off by default: "
+        "the site draws the preset name itself, so a baked caption duplicates it)",
+    )
     args = parser.parse_args()
 
     binary = Path(args.binary)
@@ -469,8 +475,9 @@ def main() -> None:
             cam_cx, cam_cy = W // 2, NOTCH_H // 2
             nd.ellipse((cam_cx - 6, cam_cy - 6, cam_cx + 6, cam_cy + 6), fill=(18, 22, 30, 255))
             nd.ellipse((cam_cx - 2, cam_cy - 2, cam_cx + 2, cam_cy + 2), fill=(44, 60, 88, 255))
-            draw_caption(img, preset["name"], preset["colors"])
-            draw_wordmark(img)
+            if args.caption:
+                draw_caption(img, preset["name"], preset["colors"])
+                draw_wordmark(img)
             img.convert("RGB").save(labeled_dir / f"{index:04d}.png")
             index += 1
 
