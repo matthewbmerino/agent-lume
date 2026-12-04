@@ -4,14 +4,12 @@ A glow around the edge of your screen, camera notch, active window, or cursor wh
 
 Native Swift. No dependencies, no network, no telemetry. Built for macOS: curves around the MacBook notch (or hugs the notch itself), taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, adapts to Light and Dark Mode, pairs with subtle Force Touch trackpad haptics, defers during full-screen presentations, stays invisible on screen shares, and respects Reduce Motion.
 
-![Seven presets: Antigravity / Gemini CLI, Claude Code, Codex, Grok Build, Hermes, Approval needed, Error state](assets/presets.png)
-
-![Four v1.5.0 optical modes: Camera-notch halo, Window-locked halo, Pointer ribbon, and Light Mode optics](assets/shapes.png)
+![Four views of agent-lume: Screen edge (Antigravity), Camera notch, Active window (Hermes), and Light Mode](assets/hero.png)
 
 <details>
-<summary>Watch 25-second demo</summary>
+<summary>Watch 14-second demo</summary>
 
-![agent-lume live aura demo across all presets and v1.5.0 shapes](assets/demo.gif)
+![agent-lume seamless 6-beat demo: screen edge, camera notch, active window, pointer ribbon, approval to Touch ID, and error](assets/demo.gif)
 
 [Download full-resolution MP4](assets/demo.mp4)
 
