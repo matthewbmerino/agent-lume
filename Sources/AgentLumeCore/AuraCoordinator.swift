@@ -1,6 +1,10 @@
 import Foundation
 import Darwin
 
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
+
 // MARK: - Lease
 
 /// The single process currently allowed to own the screen, as stored in

@@ -1,6 +1,10 @@
 import Foundation
 import Darwin
 
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
+
 // MARK: - CLI model
 
 public enum HookCLIKind: String, Equatable {

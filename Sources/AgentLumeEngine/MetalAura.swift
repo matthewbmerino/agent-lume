@@ -13,13 +13,58 @@ public enum MetalAuraLayout {
     /// 192 bytes: a 64-byte prologue followed by eight `float4` palette slots.
     public static let uniformsStride: Int = MemoryLayout<CausticUniforms>.stride
 
+    /// 416 bytes: the fixed 24-point real-path trail bound at `[[buffer(1)]]`.
+    /// Mirrored exactly by the MSL `PointerTrail` struct and by
+    /// `Tools/DemoFrames/main.swift`.
+    public static let pointerTrailStride: Int = MemoryLayout<PointerTrailBuffer>.stride
+
+    /// Byte offset of the trail's first `float4` point (32).
+    public static let pointerTrailPointsOffset: Int =
+        MemoryLayout<PointerTrailBuffer>.offset(of: \PointerTrailBuffer.points) ?? -1
+
     /// Byte offset of the `notchScale` slot (60). Three-way contract, mirrored by
     /// the MSL `Uniforms.notchScale`:
-    ///   `> 0`  local camera-notch halo, the value is the backing scale
-    ///   `0`    full-screen bezel or window-locked aura
-    ///   `< 0`  local pointer halo: scale = `-notchScale`, and
-    ///          `notchRect = (localPtrXPx, localPtrYPx, rRingPx, rInPx)`
+    ///   `> 0`     local camera-notch halo, the value is the backing scale
+    ///   `0`       full-screen bezel
+    ///   `-100…0`  local pointer halo: scale = `-notchScale`, and
+    ///             `notchRect = (localPtrXPx, localPtrYPx, rRingPx, rInPx)`
+    ///   `<= -100` live window halo: scale = `-notchScale - 100`, and
+    ///             `notchRect = (windowCenterXPx, windowCenterYPx,
+    ///             halfWidthPx, halfHeightPx)`
     public static let notchScaleOffset: Int = MemoryLayout<CausticUniforms>.offset(of: \CausticUniforms.notchScale) ?? -1
+
+    /// Everything at or below this `notchScale` is a live window surface. Far
+    /// outside any real backing scale (max 3), which keeps the pointer mode
+    /// `-1…-3` unambiguous.
+    public static let windowTrackingThreshold: Float = -100.0
+
+    /// Which optical mode one uniform payload selects.
+    public enum UniformMode: Equatable {
+        case notch
+        case bezel
+        case pointer
+        case window
+    }
+
+    /// Pure dispatch mirror of `causticFragment`, so the Swift tracker and the
+    /// shader can never disagree about what a signed scale means.
+    public static func mode(forNotchScale notchScale: Float) -> UniformMode {
+        if notchScale <= windowTrackingThreshold { return .window }
+        if notchScale > 0 { return .notch }
+        if notchScale < 0 { return .pointer }
+        return .bezel
+    }
+
+    /// `-(100 + backingScale)`: the window-tracking sentinel for one display.
+    public static func windowTrackingScale(backingScale: CGFloat) -> Float {
+        let scale = max(1.0, backingScale.isFinite ? backingScale : 1.0)
+        return -(100.0 + Float(scale))
+    }
+
+    /// Backing scale recovered from a window-tracking `notchScale`.
+    public static func windowBackingScale(fromNotchScale notchScale: Float) -> CGFloat {
+        CGFloat(max(1.0, -notchScale - 100.0))
+    }
 
     /// The Metal Shading Language source for the caustic bezel shader (exposed
     /// for regression tests verifying perimeter continuity and uniform layout).
@@ -33,7 +78,7 @@ struct CausticUniforms {
     var colorCount: Int32          // offset 16, size 4
     var reduceMotion: Int32        // offset 20, size 4
     var edrHeadroom: Float         // offset 24, size 4
-    var cornerRadius: Float        // offset 28, size 4
+    var cornerRadius: Float        // offset 28, size 4 (bezel glass radius; pointer items: parked at 0)
     var notchRect: SIMD4<Float>    // offset 32, size 16 (x=offset, y=width, z=height, w=radius)
     var motionStyle: Int32         // offset 48, size 4 (0 completion, 1 approval, 2 error, 3 greenlight)
     var lightMode: Int32           // offset 52, size 4
@@ -49,6 +94,74 @@ struct CausticUniforms {
     var c7: SIMD4<Float>           // offset 176 → stride 192
 }
 
+/// Fixed-size, C-compatible payload for the real-path liquid-silk trail,
+/// bound at `[[buffer(1)]]` beside the 192-byte `CausticUniforms`.
+///
+/// 416 bytes, 16-byte aligned: a 32-byte prologue plus 24 `float4` points at
+/// offset 32. `points[i]` is `(xPt, yPt, ageSec, widthScale)` in
+/// display-centre-relative, Y-up **points** (the shader divides its drawable
+/// pixels by the backing scale, so points are exact on 1x and 2x alike).
+///
+/// Node `0` is always the smoothed live cursor tip at `ageSec = 0.0`. The tuple
+/// (rather than an array) is what makes the whole buffer live on the stack: no
+/// heap allocation per frame, and `setFragmentBytes` copies it in one go.
+public struct PointerTrailBuffer {
+    /// Number of active points, `0...24`.
+    public var count: Int32
+    /// Trail lifetime in seconds (the shader fades by `ageSec / maxAge`).
+    public var maxAge: Float
+    /// `0` = moving, `1` = calmly at rest. Pre-damped on the CPU, never snapped.
+    public var restAmount: Float
+    /// Smoothed speed intensity `0...1`.
+    public var speedNorm: Float
+    /// Tight screen-local Y-up point AABB minimum (early-out).
+    public var boundsMin: SIMD2<Float>
+    /// Tight screen-local Y-up point AABB maximum (early-out).
+    public var boundsMax: SIMD2<Float>
+    /// 24 `(xPt, yPt, ageSec, widthScale)` points, newest first.
+    public var points: (
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+    )
+
+    /// Fixed capacity of `points`.
+    public static let capacity: Int = 24
+
+    public init() {
+        count = 0
+        maxAge = 0.44
+        restAmount = 0
+        speedNorm = 0
+        boundsMin = .zero
+        boundsMax = .zero
+        points = (
+            .zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero,
+            .zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero,
+            .zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero
+        )
+    }
+
+    /// The point at `index`, or `.zero` when out of range.
+    public func point(at index: Int) -> SIMD4<Float> {
+        guard index >= 0, index < Self.capacity else { return .zero }
+        return withUnsafePointer(to: points) { raw in
+            raw.withMemoryRebound(to: SIMD4<Float>.self, capacity: Self.capacity) { $0[index] }
+        }
+    }
+
+    /// Writes the point at `index`, ignoring out-of-range indices.
+    public mutating func setPoint(_ index: Int, _ value: SIMD4<Float>) {
+        guard index >= 0, index < Self.capacity else { return }
+        withUnsafeMutablePointer(to: &points) { raw in
+            raw.withMemoryRebound(to: SIMD4<Float>.self, capacity: Self.capacity) { $0[index] = value }
+        }
+    }
+}
+
 /// The screen-edge aura: a Metal fragment shader on a full-screen `CAMetalLayer`.
 ///
 /// Rendering is best-effort. `render` returns `false` on any Metal failure
@@ -57,17 +170,20 @@ struct CausticUniforms {
 enum MetalBorderAura {
     // MARK: - Per-surface state
 
-    private struct RenderItem {
+    struct RenderItem {
         let window: NSWindow
         let layer: CAMetalLayer
         let pipeline: MTLRenderPipelineState
-        let cornerRadiusPx: Float
+        /// Bezel glass corner radius, or 0 for a pointer surface (the pointer
+        /// trail now carries its own geometry in `pointerTrail`).
+        var cornerRadiusPx: Float
         /// Surface-local uniform payload: notch geometry, or the live pointer
         /// offset for a `--hold` pointer halo. Rewritten every frame by
         /// `updatePointerTracking`.
         var notchVector: SIMD4<Float>
-        /// > 0 for a notch surface; 0 for a bezel/window surface; < 0 for a
-        /// pointer halo (the magnitude is the backing scale).
+        /// > 0 for a notch surface; 0 for a bezel surface; `-100…0` for a
+        /// pointer halo; `<= -100` for a live window surface (the magnitude
+        /// carries the backing scale, offset by 100).
         let notchScale: Float
         let edrHeadroom: Float
         let colorCount: Int32
@@ -75,6 +191,14 @@ enum MetalBorderAura {
         /// Global frame of the display this surface lives on, used by the hold
         /// tracker to detect a cursor crossing onto another monitor.
         let screenFrame: CGRect
+        /// Window-tracking surfaces only: the tracked window's dissolve weight
+        /// (0…1). Encoded into the uniform's `edrHeadroom` sign at draw time, so
+        /// the 192-byte layout never changes.
+        var visibility: Float = 1.0
+        /// Pointer surfaces only: the fixed 24-point real-path trail, rebuilt
+        /// once per frame by `PointerTracker` for this display. Written to
+        /// `[[buffer(1)]]`; other surfaces simply carry an empty buffer.
+        var pointerTrail = PointerTrailBuffer()
     }
 
     // MARK: - Shader
@@ -90,18 +214,33 @@ enum MetalBorderAura {
         int colorCount;
         int reduceMotion;
         float edrHeadroom;
-        float cornerRadius;
+        float cornerRadius;     // bezel glass radius; pointer items: parked at 0
         float4 notchRect;   // x=centerOffsetX, y=width, z=height, w=cornerRadius (pixels)
         int motionStyle;    // 0 completion, 1 approval, 2 error, 3 greenlight
         int lightMode;
         float greenlightTime;   // -1 when idle, >= 0 during the SIGUSR1 approval morph
         float notchScale;       // >0 notch window backing scale, 0 bezel, <0 pointer halo
+                                // (<= -100: live window halo, scale = -notchScale - 100)
         float4 colors[8];
     };
 
     struct VertexOut {
         float4 position [[position]];
         float2 uv;
+    };
+
+    // Fixed-size real-path trail, byte-identical to Swift `PointerTrailBuffer`:
+    // 32-byte prologue + 24 float4 points = 416 bytes. `points[i]` is
+    // (xPt, yPt, ageSec, widthScale) in display-centre-relative Y-up points;
+    // node 0 is always the smoothed live cursor tip at age 0.
+    struct PointerTrail {
+        int count;              // 0...24 active real-path nodes (0 = live tip)
+        float maxAge;           // trail lifetime in seconds
+        float restAmount;       // 0 = moving, 1 = calmly at rest (CPU-damped)
+        float speedNorm;        // 0...1 smoothed speed intensity
+        float2 boundsMin;       // tight screen-local Y-up point AABB
+        float2 boundsMax;
+        float4 points[24];      // (xPt, yPt, ageSec, widthScale), newest first
     };
 
     vertex VertexOut causticVertex(uint vid [[vertex_id]]) {
@@ -131,34 +270,44 @@ enum MetalBorderAura {
         return min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
     }
 
-    // Tilted, gently precessing elliptical flight path for the light ribbon.
-    float2 wispOffset(float tau, float rx, float ry, float tilt, float rate) {
-        float a = tau * rate;
-        float lx = cos(a) * rx;
-        float ly = sin(a + 0.24 * sin(tau * 1.1)) * ry;
-        float c = cos(tilt);
-        float s = sin(tilt);
-        return float2(lx * c - ly * s, lx * s + ly * c);
+    // Exact analytic projection onto a straight segment a -> b. Used for the
+    // two end segments of the midpoint spline (`a0 == c` or `c == a1`), where a
+    // quadratic reparameterisation has zero endpoint derivative (`dB = 0`) and
+    // Newton-Raphson converges slowly right at the cursor tip.
+    float2 projectSegment(float2 p, float2 a, float2 b) {
+        float2 ab = b - a;
+        float len2 = dot(ab, ab);
+        if (len2 < 1e-6) {
+            return float2(length(p - a), 0.0);
+        }
+        float s = clamp(dot(p - a, ab) / len2, 0.0, 1.0);
+        return float2(length(p - (a + ab * s)), s);
+    }
+
+    // Distance from `p` to the chord a->b. Used only as a conservative pruning
+    // bound: a quadratic Bezier never strays further than `0.5 * |control - mid|`
+    // from its chord, so `chordDistance - deviation` is a true lower bound.
+    float chordDistance(float2 p, float2 a, float2 b) {
+        return projectSegment(p, a, b).x;
     }
 
     // Analytic projection of `pt` onto a quadratic Bezier curve B(s) interpolating
-    // P0 (head, s=0), P1 (control) and P2 (tail, s=1). Four coarse seeds avoid
-    // concavity traps, followed by four damped Newton-Raphson steps.
+    // A0 (s=0), C (control) and A1 (s=1). Three coarse seeds avoid concavity
+    // traps, followed by three damped Newton-Raphson steps.
     // Returns float2(distancePt, arcParamS in [0, 1]).
-    float2 projectQuadBezier(float2 pt, float2 p0, float2 p1, float2 p2) {
-        float2 B = 2.0 * (p1 - p0);
-        float2 C = p0 - 2.0 * p1 + p2;
+    float2 projectQuadBezier(float2 pt, float2 a0, float2 c, float2 a1) {
+        float2 B = 2.0 * (c - a0);
+        float2 C = a0 - 2.0 * c + a1;
         if (dot(B, B) + dot(C, C) < 1e-4) {
-            return float2(length(pt - p0), 0.0);
+            return float2(length(pt - a0), 0.0);
         }
 
-        // Coarse seed across [0, 1] so curved ~100 deg arcs never lock onto the wrong branch.
         float bestS = 0.0;
         float bestD2 = 1e20;
-        float seeds[4] = { 0.08, 0.36, 0.64, 0.92 };
-        for (int i = 0; i < 4; i++) {
+        float seeds[3] = { 0.16, 0.5, 0.84 };
+        for (int i = 0; i < 3; i++) {
             float si = seeds[i];
-            float2 diff = (p0 + si * (B + si * C)) - pt;
+            float2 diff = (a0 + si * (B + si * C)) - pt;
             float d2 = dot(diff, diff);
             if (d2 < bestD2) {
                 bestD2 = d2;
@@ -167,18 +316,17 @@ enum MetalBorderAura {
         }
 
         float s = bestS;
-        for (int iter = 0; iter < 4; iter++) {
-            float2 pos = p0 + s * (B + s * C);
+        for (int iter = 0; iter < 3; iter++) {
+            float2 pos = a0 + s * (B + s * C);
             float2 dB = B + 2.0 * s * C;
-            float2 ddB = 2.0 * C;
             float2 diff = pos - pt;
             float num = dot(diff, dB);
             float baseDen = dot(dB, dB);
-            float den = max(baseDen + dot(diff, ddB), baseDen * 0.25 + 1e-3);
+            float den = max(baseDen + dot(diff, 2.0 * C), baseDen * 0.25 + 1e-3);
             s = clamp(s - num / den, 0.0, 1.0);
         }
 
-        float2 finalPos = p0 + s * (B + s * C);
+        float2 finalPos = a0 + s * (B + s * C);
         return float2(length(finalPos - pt), s);
     }
 
@@ -373,44 +521,266 @@ enum MetalBorderAura {
         return float4(col * alpha, alpha);
     }
 
-    // Fluid liquid-silk pointer aura (v1). Only reached when `u.notchScale < 0`,
-    // i.e. a stationary full-screen Metal layer per display (zero `setFrameOrigin`
-    // tear/desync at 120 Hz, instant GPU early-out outside the cursor's reach).
+    // Live window halo. Only reached when `u.notchScale <= -100`, i.e. a
+    // stationary full-screen Metal layer per display. The uniform carries the
+    // tracked window's geometry in Y-up drawable pixels relative to the display
+    // centre:
+    //   notchScale   = -(100 + backingScale)
+    //   notchRect    = (centerXPx, centerYPx, halfWidthPx, halfHeightPx)
+    //   cornerRadius = the window's glass radius in px
+    //   edrHeadroom  < 0 -> the window is dissolving; -edrHeadroom is visibility
     //
-    // One singular, C-infinity quadratic Bezier light-ribbon glides serenely around
-    // the cursor, sharing the bezel/notch specular rim and liquid caustic DNA,
-    // with continuous brand spectrum flow head->tail and subtle 3D depth passing
-    // behind the arrow. Zero `atan2`, every smoothstep edge0 < edge1.
-    float4 pointerFragment(VertexOut in, constant Uniforms& u) {
-        float scale = max(-u.notchScale, 1.0);
-        float2 px = in.uv * u.resolution;
-        float2 halfRes = u.resolution * 0.5;
-        float2 pt = (px - halfRes) / scale;
-        float2 livePt = u.notchRect.xy / scale;
-        float2 trailPt = u.notchRect.zw / scale;
-        float2 midPt = 0.5 * (livePt + trailPt);
-        float speedPt = length(livePt - trailPt);
-
-        // Instant GPU early-out for pixels outside the ribbon's reach.
-        if (length(pt - midPt) > (96.0 + speedPt * 0.6)) {
+    // The same liquid caustic material as the bezel and notch hugs the moving
+    // window's rounded contour, so a drag across two displays lights both
+    // surfaces at once. A zero `notchRect` (off this display, hidden, or fully
+    // faded) exits in two instructions, which is what keeps the idle second
+    // monitor free.
+    float4 windowFragment(VertexOut in, constant Uniforms& u) {
+        if (u.notchRect.z <= 1.0 || u.notchRect.w <= 1.0) {
             return float4(0.0);
         }
 
-        // --- Semantic choreographies (serene Apple pacing) -------------------
+        // A dissolving window rides in on the sign of `edrHeadroom`; while it
+        // fades the SDR path runs, so the 192-byte layout stays untouched.
+        float visibility = 1.0;
+        float headroom = u.edrHeadroom;
+        if (headroom < 0.0) {
+            visibility = clamp(-headroom, 0.0, 1.0);
+            headroom = 1.0;
+        }
+
+        float scale = max(-u.notchScale - 100.0, 1.0);
+        float2 px = in.uv * u.resolution;
+        float2 halfRes = u.resolution * 0.5;
+        float2 pt = (px - halfRes) / scale;          // Y-up points from screen centre
+        float2 winCenterPt = u.notchRect.xy / scale;
+        float2 winHalfPt = max(u.notchRect.zw / scale, float2(1.0));
+        float winRPt = max(u.cornerRadius / scale, 1.0);
+
+        // Signed distance to the window: negative inside, positive outside.
+        // Matches Screen Edge (`causticFragment`) 1-to-1: lush inward glass
+        // wash normalized to the window's smaller dimension, with crisp 1.5 pt
+        // outer anti-aliasing right on the window border.
+        float2 local = pt - winCenterPt;
+        float dWin = sdRoundedBox(pt - winCenterPt, winHalfPt, winRPt);
+        float winMinDim = max(min(winHalfPt.x, winHalfPt.y) * 2.0, 120.0);
+        float edgeDist = max(0.0, -dWin);
+        float normDist = edgeDist / winMinDim;
+        if (dWin > 2.0 || normDist > 0.22) {
+            return float4(0.0);
+        }
+
+        // --- Choreographies (C-infinity) ---------------------------------------
+        // Matches the Screen Edge (`causticFragment`) choreography 1-to-1: the
+        // liquid light blooms in everywhere around the full window perimeter at
+        // once and flows continuously — never creeping out of the corners.
         float t = u.time;
+        bool timed = (u.duration >= 0.0);
+        float progress = timed ? clamp(t / max(u.duration, 0.01), 0.0, 1.0) : clamp(t / 2.4, 0.0, 1.0);
+        int style = u.motionStyle;
+        bool greenlight = (style == 3) || (u.greenlightTime >= 0.0);
+        float waveTime = (style == 2) ? t * 0.62 : t;
+        float styleEnvelope = 1.0;
+        float styleWeight = 1.0;
+        float greenCrest = 0.0;
+        float holdBreathPt = 0.0;
+        float errorBasePt = 0.0;
+
+        float envIn;
+        float envOut;
+        float breathe;
+        if (!timed) {
+            envIn = smoothstep(0.0, 0.35, t);
+            envOut = 1.0;
+            breathe = (u.reduceMotion != 0) ? 1.0 : (0.86 + 0.14 * sin(t * 2.4));
+        } else {
+            envIn = smoothstep(0.0, 0.19, progress);
+            envOut = 1.0 - smoothstep(0.69, 1.0, progress);
+            breathe = (u.reduceMotion != 0) ? 1.0 : (0.89 + 0.11 * sin(progress * 6.2831853 * 1.25));
+        }
+
+        if (style == 1) {
+            // Approval: polite lub-dub while timed; a living breath when held.
+            if (timed && u.reduceMotion == 0) {
+                float d1 = (progress - 0.24) / 0.055;
+                float d2 = (progress - 0.58) / 0.065;
+                styleEnvelope *= 1.0 + 0.42 * exp(-(d1 * d1)) + 0.26 * exp(-(d2 * d2));
+            }
+            if (!timed && u.reduceMotion == 0) {
+                holdBreathPt = 1.8 * sin(t * 2.4);
+            }
+            float topWeight = smoothstep(-winHalfPt.y, winHalfPt.y, local.y);
+            styleWeight = mix(0.72, 1.22, topWeight);
+        } else if (style == 2) {
+            // Error: fast recoil, heavy along the window's bottom edge.
+            if (timed) {
+                envIn = smoothstep(0.0, 0.11, progress);
+                envOut = 1.0 - smoothstep(0.55, 1.0, progress);
+            }
+            float bottomWeight = 1.0 - smoothstep(-winHalfPt.y, winHalfPt.y, local.y);
+            errorBasePt = 3.5 * bottomWeight;
+            styleWeight = mix(0.78, 1.18, bottomWeight);
+        }
+
+        if (greenlight) {
+            // Touch ID greenlight: a crest sweeps diagonally out of the top-right corner.
+            float2 origin = winCenterPt + winHalfPt;
+            float diag = length(pt - origin) / max(length(winHalfPt * 2.0), 1.0);
+            float front = (u.greenlightTime >= 0.0) ? (u.greenlightTime * 1.55) : (progress * 1.55);
+            float dg = (diag - front) / 0.09;
+            greenCrest = exp(-(dg * dg));
+        }
+
+        // --- Orbital perimeter harmonics (exact Screen Edge match, zero atan2) --
+        // Unit direction `(c1, s1) = (cos theta, sin theta)` around the window
+        // centre produces the exact integer harmonics (2x, 3x, 4x, 5x, 8x) and
+        // seamless 0...1 palette phase of `causticFragment` with zero branch cuts.
+        float2 aspectNorm = local / max(winHalfPt, float2(1.0));
+        float2 uDir = normalize(aspectNorm + float2(1e-5, 0.0));
+        float c1 = uDir.x;
+        float s1 = uDir.y;
+        float c2 = c1 * c1 - s1 * s1;
+        float s2 = 2.0 * s1 * c1;
+        float c3 = c2 * c1 - s2 * s1;
+        float s3 = s2 * c1 + c2 * s1;
+        float c4 = c2 * c2 - s2 * s2;
+        float s4 = 2.0 * s2 * c2;
+        float c5 = c4 * c1 - s4 * s1;
+        float s5 = s4 * c1 + c4 * s1;
+        float c8 = c4 * c4 - s4 * s4;
+        float s8 = 2.0 * s4 * c4;
+
+        float halfAngle = acos(clamp(c1, -1.0, 1.0)) / 6.28318530718;
+        float angle01 = (s1 >= 0.0) ? halfAngle : (1.0 - halfAngle);
+
+        float rim = exp(-pow(normDist / 0.0062, 1.85));
+        float wave1;
+        float wave2;
+        float liquidWidth;
+        float caustic1;
+        float caustic2;
+        float colorPhase;
+
+        if (u.reduceMotion != 0) {
+            breathe = 1.0;
+            wave1 = 0.0;
+            wave2 = 0.0;
+            liquidWidth = 0.036 * (0.72 + 0.28 * envIn);
+            colorPhase = angle01 + normDist * 0.45;
+            caustic1 = 0.22;
+            caustic2 = 0.14;
+        } else {
+            float inner2 = s2 * cos(waveTime * 1.05) + c2 * sin(waveTime * 1.05);
+            float w1Phase = -waveTime * 1.85 + inner2;
+            wave1 = s3 * cos(w1Phase) + c3 * sin(w1Phase);
+
+            float w2Phase = waveTime * 2.35 - normDist * 22.0;
+            wave2 = c4 * cos(w2Phase) - s4 * sin(w2Phase);
+
+            liquidWidth = (0.033 + 0.014 * (0.5 + 0.5 * wave1) + 0.006 * wave2) * (0.58 + 0.42 * envIn);
+
+            float c1Phase = waveTime * 2.6 + wave1 * 1.8 - normDist * 44.0;
+            caustic1 = pow(0.5 + 0.5 * (s5 * cos(c1Phase) + c5 * sin(c1Phase)), 4.0);
+
+            float c2Phase = -waveTime * 3.5 + wave2 * 1.5 + normDist * 34.0;
+            caustic2 = pow(0.5 + 0.5 * (c8 * cos(c2Phase) - s8 * sin(c2Phase)), 5.0);
+
+            colorPhase = angle01 + waveTime * 0.22 + wave1 * 0.075 + normDist * 1.25;
+        }
+
+        liquidWidth += (holdBreathPt + errorBasePt) / winMinDim;
+        float outerAura = exp(-pow(normDist / max(liquidWidth, 0.0035), 1.4));
+        float filament = (caustic1 * 0.55 + caustic2 * 0.45) * exp(-normDist / 0.030);
+
+        float filamentGain = (u.lightMode != 0) ? 0.18 : 0.36;
+        float rimGain = (u.lightMode != 0) ? 0.22 : 0.40;
+        float auraGain = (u.lightMode != 0) ? 0.82 : 1.0;
+
+        float3 baseCol = samplePalette(u, colorPhase);
+        float3 shiftCol = samplePalette(u, colorPhase + 0.16 + wave2 * 0.065);
+        float3 col = mix(baseCol, shiftCol, 0.38 + 0.30 * caustic1);
+
+        col += float3(1.0) * (filament * filamentGain + rim * rimGain);
+        col += float3(0.16, 0.95, 0.52) * (greenCrest * 0.45);
+
+        if (u.lightMode != 0) {
+            float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
+            col = clamp(mix(float3(luma), col, 1.24) * 0.92, 0.0, 1.0);
+        }
+
+        float envelope = envIn * envOut * breathe * styleEnvelope * styleWeight * visibility;
+        float alpha = clamp((outerAura * auraGain * 0.68 + filament * 0.34 + rim * 0.52) * envelope, 0.0, 0.90);
+        alpha = clamp(alpha + greenCrest * 0.22 * clamp(outerAura + rim, 0.0, 1.0) * visibility, 0.0, 0.90);
+
+        if (dWin > 0.0) {
+            alpha *= 1.0 - smoothstep(0.0, 1.5, dWin);
+        }
+
+        if (headroom > 1.0) {
+            float3 outCol = srgbToLinear(clamp(col, 0.0, 1.0));
+            float lift = clamp(headroom, 1.0, 1.75);
+            float specularMask = clamp(rim * 0.78 + filament * 0.55, 0.0, 1.0);
+            outCol *= 1.0 + (lift - 1.0) * specularMask;
+            return float4(outCol * alpha, alpha);
+        }
+        return float4(col * alpha, alpha);
+    }
+
+    // Real-path liquid-silk pointer aura (v3). Only reached when
+    // `u.notchScale < 0`, i.e. a stationary full-screen Metal layer per display
+    // (zero `setFrameOrigin` tear at 120 Hz, instant GPU early-out outside the
+    // trail's reach). `trail` carries the last 24 REAL cursor samples: node 0 is
+    // the smoothed live tip at age 0, the rest are the hand's actual path.
+    //
+    // Geometry: the nodes are walked as a chain of quadratic Beziers whose
+    // anchors are the midpoints between consecutive nodes and whose control
+    // point is the node itself. That is the classic quadratic midpoint spline:
+    // C_k + C_{k-1} == 2 * A_k holds identically, so the parametric derivative
+    // matches at EVERY joint. A real S-curve, arc, loop or hairpin therefore
+    // renders with zero polygonal corners and zero sideways whip. The two end
+    // segments (P0 -> mid(P0,P1) and mid(Pn-2,Pn-1) -> Pn-1) fall out of the same
+    // formula and read as rounded head/tail caps.
+    //
+    // Material: while moving, a razor filament (coreR 2.6 -> 0.45 pt) rides the
+    // path inside a feathered chromatic halo, with a liquid-caustic shimmer
+    // flowing along the arc. Every optical term is parameterised by CONTINUOUS
+    // quantities only — node age in seconds and real arc length in points — so
+    // the frame where the dead tail node is pruned is pixel-identical to the
+    // frame before it. When the hand stops, `restAmount` (damped at
+    // tau = 0.14 s on the CPU) dissolves the tail into a borderless,
+    // radially symmetric ember centred exactly on node 0: no ring, no donut,
+    // no hard cap, zero atan2, so a resting cursor can never drift or jitter.
+    // Moving again pulls the silk ribbon smoothly back out of the same ember.
+    //
+    // Deliberately zero atan2, and every smoothstep keeps literal edges with
+    // edge0 < edge1.
+    float4 pointerFragment(VertexOut in, constant Uniforms& u, constant PointerTrail& trail) {
+        float2 halfRes = u.resolution * 0.5;
+        float2 pt = (in.uv * u.resolution - halfRes) / max(-u.notchScale, 1.0);
+
+        // Instant GPU AABB early-out: four comparisons for every pixel that can
+        // never see the trail, which is nearly the whole screen every frame.
+        if (pt.x < trail.boundsMin.x || pt.x > trail.boundsMax.x ||
+            pt.y < trail.boundsMin.y || pt.y > trail.boundsMax.y) {
+            return float4(0.0);
+        }
+
+        int count = clamp(trail.count, 0, 24);
+        if (count < 1) {
+            return float4(0.0);
+        }
+
+        float maxAge = max(trail.maxAge, 0.02);
+        float rest = clamp(trail.restAmount, 0.0, 1.0);
+        bool calm = (u.reduceMotion != 0);
+        float t = u.time;
+
+        // --- Semantic choreography (serene Apple pacing) ----------------------
         bool timed = (u.duration >= 0.0);
         float progress = timed ? clamp(t / max(u.duration, 0.3), 0.0, 1.0) : clamp(t / 2.4, 0.0, 1.0);
         int style = u.motionStyle;
         bool greenlight = (style == 3) || (u.greenlightTime >= 0.0);
-
-        float wake = clamp(speedPt / 32.0, 0.0, 1.0);
-        float rx = 25.5;
-        float ry = 14.5;
-        float rate = 2.05;
-        float tailSec = 0.80;
-        float styleEnvelope = 1.0;
-        float exhaleBoost = 0.0;
-        float emeraldWaveS = -1.0;
+        float waveTime = (style == 2) ? t * 0.62 : t;
 
         float envIn;
         float envOut;
@@ -418,168 +788,271 @@ enum MetalBorderAura {
         if (!timed) {
             envIn = smoothstep(0.0, 0.32, t);
             envOut = 1.0;
-            breathe = 0.88 + 0.12 * sin(t * 2.1);
+            breathe = 0.90 + 0.10 * sin(waveTime * 2.1);
         } else {
-            envIn = smoothstep(0.0, 0.14, progress);
-            envOut = 1.0 - smoothstep(0.68, 1.0, progress);
+            envIn = smoothstep(0.0, 0.15, progress);
+            envOut = 1.0 - smoothstep(0.70, 1.0, progress);
             breathe = 1.0;
         }
 
+        float styleGain = 1.0;
+        float widthGain = 1.0;
+        float pearlR = 11.5;
+        float exhalePt = 0.0;
+        float emeraldS = -1.0;
+        float tension = 0.0;
+
         if (style == 0) {
-            // Completion: one calm brushstroke swoop, then tail catches head and exhales.
-            if (timed && u.reduceMotion == 0) {
-                float swoop = smoothstep(0.0, 0.22, progress);
-                float settle = smoothstep(0.66, 1.0, progress);
-                rx = mix(19.0, 26.5, swoop) + 3.5 * settle;
-                ry = mix(11.5, 15.0, swoop) + 2.0 * settle;
-                tailSec = mix(0.84, 0.28, settle);
-                exhaleBoost = settle * 3.0;
+            // Completion: one calm brushstroke, then the tail catches the head
+            // and the ribbon exhales into the pearl.
+            if (timed && !calm) {
+                float settle = smoothstep(0.62, 1.0, progress);
+                widthGain = mix(1.10, 0.92, settle);
+                exhalePt = settle * 3.0;
+                pearlR += settle * 1.5;
             }
         } else if (style == 1) {
-            // Approval: polite lub-dub timed; calm low-fatigue drift when held.
+            // Approval: a polite lub-dub on the pearl; a living breath when held.
             if (timed) {
-                rate = 1.65;
-                tailSec = 0.78;
-                if (u.reduceMotion == 0) {
+                if (!calm) {
                     float d1 = (progress - 0.24) / 0.055;
                     float d2 = (progress - 0.58) / 0.065;
                     float lub = exp(-(d1 * d1));
                     float dub = exp(-(d2 * d2));
-                    rx = 25.0 + 2.8 * lub + 1.7 * dub;
-                    ry = 14.5 + 1.8 * lub + 1.1 * dub;
-                    styleEnvelope = 1.0 + 0.34 * lub + 0.20 * dub;
+                    styleGain = 1.0 + 0.34 * lub + 0.20 * dub;
+                    pearlR += 2.6 * lub + 1.6 * dub;
+                    widthGain = 1.0 + 0.22 * lub + 0.12 * dub;
                 }
-            } else {
-                // Slow attentive orbit (~7 s/rev) that never becomes a metronome over 90 s.
-                rate = 0.90;
-                tailSec = 0.95;
-                if (u.reduceMotion == 0) {
-                    rx = 25.5 + 1.6 * sin(t * 2.1);
-                    ry = 14.5 + 1.1 * cos(t * 1.9);
-                }
+            } else if (!calm) {
+                float holdBreath = 0.5 + 0.5 * sin(waveTime * 0.9);
+                pearlR += 1.4 * holdBreath;
+                styleGain = 0.92 + 0.10 * holdBreath;
             }
         } else if (style == 2) {
-            // Error: tension via tightness, never frantic speed.
-            rate = 2.4;
-            tailSec = 0.34;
+            // Error: tension through tightness, never frantic speed.
+            tension = 1.0;
+            widthGain = 0.82;
             if (timed) {
                 envIn = smoothstep(0.0, 0.10, progress);
                 envOut = 1.0 - smoothstep(0.55, 1.0, progress);
             }
-            float dRec = (t - 0.12) / 0.07;
-            float recoil = (u.reduceMotion != 0) ? 0.0 : 3.2 * exp(-(dRec * dRec));
-            rx = 18.0 - recoil;
-            ry = 11.0 - recoil * 0.5;
+            float dRec = (waveTime - 0.12) / 0.07;
+            float recoil = calm ? 0.0 : exp(-(dRec * dRec));
+            pearlR -= 2.4 * recoil;
+            styleGain += 0.18 * recoil;
         }
 
         if (greenlight) {
-            // Emerald release: crest sweeps head-to-tail along s as the ribbon opens out.
+            // Touch ID greenlight: an emerald crest sweeps head -> tail along s
+            // as the ribbon opens out.
             float gT = (u.greenlightTime >= 0.0) ? u.greenlightTime : (progress * 0.7);
-            float pOpen = clamp(gT / 0.62, 0.0, 1.0);
-            float invO = 1.0 - pOpen;
-            float openEase = 1.0 - invO * invO * invO;
-            rx = mix(24.0, 50.0, openEase);
-            ry = mix(14.0, 28.0, openEase);
-            rate = 2.6;
-            tailSec = mix(0.82, 0.45, openEase);
-            emeraldWaveS = clamp(gT / 0.35, 0.0, 1.3);
+            emeraldS = clamp(gT / 0.35, 0.0, 1.3);
+            float closed = clamp(gT / 0.62, 0.0, 1.0);
+            float openEase = 1.0 - (1.0 - closed) * (1.0 - closed) * (1.0 - closed);
+            widthGain *= mix(1.0, 1.35, openEase);
+            pearlR += openEase * 3.0;
         }
 
-        // Tuck sleekly beside the arrow during fast cursor glides.
-        rx *= mix(1.0, 0.80, wake);
-        ry *= mix(1.0, 0.86, wake);
+        // --- Closest point on the real path (C1 quadratic midpoint spline) ----
+        // While moving (`rest == 0`), node 0 is fresh (`headAge == 0`). As the
+        // hand comes to a stop, `headAge` smoothly tracks `node[1].age` so the
+        // front and back of the cursor tip fade out in exact lockstep — zero
+        // bright half-moon lingering ahead of a dying tail, and zero sudden
+        // wink-out when `liveArcPt` finishes collapsing.
+        float headAge = (count > 1)
+            ? min(trail.points[1].z, maxAge) * smoothstep(0.05, 0.72, rest)
+            : maxAge;
+        float2 head = trail.points[0].xy;
+        float dHead = length(pt - head);
+        float bestD = dHead;
+        float bestAge = headAge;
+        float bestWidth = trail.points[0].w;
 
-        float orbitT = (u.reduceMotion != 0) ? 0.0 : t;
-        float activeTail = (u.reduceMotion != 0) ? 0.0 : tailSec;
-        float tilt = 0.42 + orbitT * 0.18;
+        // Arc length along the very path being splined, in points, accumulated
+        // from the live tip. These are prefix sums of node-to-node distances, so
+        // every surviving node keeps a byte-identical arc coordinate when the
+        // dead tail is pruned: nothing below can jump as `count` ticks down.
+        // `liveArcPt` additionally weights each chord by how alive its endpoints
+        // are, so a segment is already worth 0 pt of ribbon before it is dropped.
+        float arcNode = 0.0;      // arc length from the head to node k
+        float chordPrev = 0.0;    // |node[k] - node[k-1]|
+        float bestArc = 0.0;
+        float liveArcPt = 0.0;
 
-        // Build one C-infinity quadratic Bezier interpolating head, curved mid, and tail.
-        float2 pHead = livePt + wispOffset(orbitT, rx, ry, tilt, rate);
-        float2 pMid  = mix(livePt, trailPt, 0.40) + wispOffset(orbitT - 0.5 * activeTail, rx, ry, tilt, rate);
-        float2 pTail = trailPt + wispOffset(orbitT - activeTail, rx, ry, tilt, rate);
-        float2 ctrl  = 2.0 * pMid - 0.5 * (pHead + pTail);
-        // Bias control point slightly toward the live head so fast flicks feel taut in air.
-        ctrl = mix(ctrl, pHead, 0.10 * wake);
+        for (int k = 0; k < count; k++) {
+            int prev = max(k - 1, 0);
+            int next = min(k + 1, count - 1);
+            float2 node = trail.points[k].xy;
+            float2 nextNode = trail.points[next].xy;
+            float2 anchorA = (k == 0) ? node : 0.5 * (trail.points[prev].xy + node);
+            float2 anchorB = (k == count - 1) ? node : 0.5 * (node + nextNode);
+            float chordNext = (next > k) ? length(nextNode - node) : 0.0;
+            // A chord only counts as visible ribbon when BOTH of its ends are
+            // alive. Using the far end alone would keep re-counting the always
+            // fresh head, so the last 6 pt would linger as a lone halo after the
+            // node behind the cursor has already died.
+            float agePrev = (prev == 0) ? headAge : trail.points[prev].z;
+            float ageCurr = (k == 0) ? headAge : trail.points[k].z;
+            float ageNext = (next == 0) ? headAge : trail.points[next].z;
+            float aliveK = 1.0 - smoothstep(0.55, 1.0, ageCurr / maxAge);
+            float aliveNext = 1.0 - smoothstep(0.55, 1.0, ageNext / maxAge);
+            liveArcPt += chordNext * min(aliveK, aliveNext);
+            // The node itself is the control point, so the tangent is shared by
+            // construction. A quadratic never strays further than this from its
+            // chord, which gives a cheap conservative reject.
+            float deviation = 0.5 * length(node - 0.5 * (anchorA + anchorB));
+            if (chordDistance(pt, anchorA, anchorB) - deviation <= bestD) {
+                // End segments (`k == 0` and `k == count - 1`) are exact straight
+                // segments (`anchorA == node` or `node == anchorB`); projecting
+                // them analytically avoids the degenerate `dB = 0` endpoint root.
+                float2 proj = (k == 0 || k == count - 1)
+                    ? projectSegment(pt, anchorA, anchorB)
+                    : projectQuadBezier(pt, anchorA, node, anchorB);
+                if (proj.x < bestD) {
+                    bestD = proj.x;
+                    // Neighbouring segments share their anchor joints, so both
+                    // arc and age are C0-continuous from segment to segment,
+                    // stable under pruning, and independent of `count`.
+                    bestArc = mix(
+                        arcNode - 0.5 * chordPrev,
+                        arcNode + 0.5 * chordNext,
+                        proj.y
+                    );
+                    float ageA = (k == 0) ? headAge : 0.5 * (agePrev + ageCurr);
+                    float ageB = (k == count - 1) ? ageCurr : 0.5 * (ageCurr + ageNext);
+                    bestAge = mix(ageA, ageB, proj.y);
+                    float wA = (k == 0) ? trail.points[0].w : 0.5 * (trail.points[prev].w + trail.points[k].w);
+                    float wB = (k == count - 1) ? trail.points[k].w : 0.5 * (trail.points[k].w + trail.points[next].w);
+                    bestWidth = mix(wA, wB, proj.y);
+                }
+            }
+            chordPrev = chordNext;
+            arcNode += chordNext;
+        }
 
-        float2 proj = projectQuadBezier(pt, pHead, ctrl, pTail);
-        float d = proj.x;
-        float s = proj.y;
+        // --- Silk ribbon ------------------------------------------------------
+        float widthScale = clamp(bestWidth, 0.7, 1.4) * widthGain;
+        float ageNorm = clamp(bestAge / maxAge, 0.0, 1.0);
+        // Purely continuous dissolve: while moving the head is fresh; as the
+        // hand stops, `headAge` ages smoothly in lockstep with the tail so the
+        // entire stroke dissolves evenly to 0.000000 before pruning.
+        float fade = pow(clamp(1.0 - ageNorm, 0.0, 1.0), 1.45)
+            * (1.0 - smoothstep(0.82, 1.0, ageNorm));
+        // The ribbon only exists where a real arc exists. `liveArcPt` is the
+        // still-visible length of the recorded path in points, so a collapsed
+        // single-node path draws no ribbon at all: zero degenerate pop.
+        float silkArcFade = smoothstep(2.0, 16.0, liveArcPt);
+        float coreR = mix(2.6, 0.45, ageNorm) * widthScale;
+        float haloR = (mix(11.5, 3.0, ageNorm) * (1.0 + 0.18 * trail.speedNorm) + exhalePt) * widthScale;
+        coreR *= mix(1.0, 0.80, tension);
+        haloR *= mix(1.0, 0.78, tension);
 
-        // --- Subtle 3D depth cueing (front swoop vivid, back pass behind arrow) --
-        float z = sin((orbitT - s * activeTail) * rate);
-        float depthScale = mix(0.86, 1.08, 0.5 + 0.5 * z);
-        float depthBright = mix(0.74, 1.14, 0.5 + 0.5 * z);
-        float behindArrow = (1.0 - smoothstep(0.0, 14.0, length(pt - livePt))) * smoothstep(0.0, 0.45, -z);
-        float backOcclusion = mix(1.0, 0.45, behindArrow);
+        float rim = exp(-pow(bestD / max(coreR, 0.35), 1.85));
+        float aura = exp(-pow(bestD / max(haloR, 1.0), 1.35));
+        // As the hand rests, the ribbon dissolves gracefully into the quiet ember.
+        float silkPresence = mix(1.0, 0.35, rest);
+        // A borderless bloom: the ribbon is never punched out around the tip, so
+        // it dissolves into the ember with no ring and no dark hole.
 
-        // --- Shared bezel/notch specular & liquid caustic material ------------
-        float taper = pow(clamp(1.0 - s, 0.0, 1.0), 1.55);
-        float headCap = 1.0 - smoothstep(0.0, 0.14, s);
-        float coreR = mix(2.7, 0.55, s) * depthScale;
-        float haloR = (mix(10.2, 2.8, s) + exhaleBoost) * depthScale * ((u.lightMode != 0) ? 1.15 : 1.0);
+        // Liquid caustic shimmer flowing continuously along the real path. The
+        // phase is a spatial coordinate in points, never `k / count`, so pruning
+        // the dead tail never shifts a single wave or colour stop.
+        float causticPhase = bestArc * 0.085 - waveTime * 2.2;
+        float causticWave = calm ? 0.20 : pow(0.5 + 0.5 * sin(causticPhase - bestD * 0.22), 3.0);
+        float filament = causticWave * exp(-bestD / 5.0);
 
-        float rim = exp(-pow(d / max(coreR, 0.4), 1.85)) * taper;
-        float aura = exp(-pow(d / max(haloR, 1.0), 1.35)) * taper;
-        float causticWave = (u.reduceMotion != 0)
-            ? 0.20
-            : pow(0.5 + 0.5 * sin(s * 16.0 - t * 3.0 - d * 0.24), 3.0);
-        float filament = causticWave * exp(-d / 5.5) * taper;
+        // Borderless moving tip highlight: fades out smoothly with `rest` so no
+        // bright white crescent lingers in front of the cursor as you brake.
+        float headCap = exp(-pow(dHead / 7.5, 1.6)) * silkArcFade * (1.0 - smoothstep(0.08, 0.68, rest));
+        float tipMist = smoothstep(0.60, 0.98, ageNorm);
 
-        // Continuous brand palette flowing head -> mid-body -> mist.
-        float colorPhase = orbitT * 0.18 + s * 0.42
-            + ((u.reduceMotion != 0) ? 0.0 : 0.04 * sin(s * 12.0 - t * 2.4));
+        // Continuous brand palette flowing head -> tail.
+        float arcNorm = clamp(bestArc / 190.0, 0.0, 1.0);
+        float colorPhase = (calm ? 0.0 : waveTime * 0.16) + arcNorm * 0.46
+            + (calm ? 0.0 : 0.05 * sin(bestArc * 0.047 - waveTime * 2.0));
         float3 baseCol = samplePalette(u, colorPhase);
         float3 shiftCol = samplePalette(u, colorPhase + 0.14);
         float3 col = mix(baseCol, shiftCol, 0.35 + 0.25 * causticWave);
 
-        // Luminous near-white pearl at the head; soft desaturation at the dying tip.
         float headWhite = headCap * ((u.lightMode != 0) ? 0.42 : 0.62);
         col = mix(col, float3(1.0), headWhite);
-        float tipMist = smoothstep(0.68, 1.0, s);
         float colLuma = dot(col, float3(0.2126, 0.7152, 0.0722));
         col = mix(col, float3(colLuma), tipMist * 0.20);
 
-        float filamentGain = (u.lightMode != 0) ? 0.16 : 0.30;
+        float filamentGain = ((u.lightMode != 0) ? 0.16 : 0.30) + 0.25 * trail.speedNorm;
         float rimGain = (u.lightMode != 0) ? 0.22 : 0.38;
+        float auraGain = (u.lightMode != 0) ? 0.78 : 1.0;
         col += float3(1.0) * (filament * filamentGain + rim * rimGain);
 
-        if (emeraldWaveS >= 0.0) {
-            float dg = (s - emeraldWaveS) / 0.18;
-            float emeraldCrest = exp(-(dg * dg)) * aura;
-            col += float3(0.16, 0.95, 0.52) * (emeraldCrest * 0.55);
+        if (emeraldS >= 0.0) {
+            float dg = (arcNorm - emeraldS) / 0.18;
+            float emeraldCrest = exp(-(dg * dg));
+            col += float3(0.16, 0.95, 0.52) * (emeraldCrest * 0.55 * (rim + 0.40 * aura));
         }
+
+        float silkAlpha = (aura * auraGain * 0.62 + filament * 0.30 + rim * 0.80)
+            * fade * silkPresence * silkArcFade;
+
+        // --- Resting cursor ember (borderless soft lume glow, zero ring) -----
+        // Fades completely to 0 while moving so ONLY the razor-sharp silk line
+        // renders during motion. When the mouse rests (hands on keyboard), a
+        // quiet, borderless radial lume glow breathes softly beneath the cursor
+        // tip — radially symmetric, zero hard ring, zero transition seam.
+        // The ember rises with `restAmount`, which is the same continuous curve
+        // that quiets the ribbon, so stopping is a cross-fade between two smooth
+        // lights rather than a swap. It deliberately does NOT also gate on
+        // `silkArcFade`: suppressing it until the arc collapses put a dip in the
+        // hand-off, and the ribbon's own age fade already dissolves it.
+        float idleT = calm ? 0.0 : t;
+        float breath = calm ? 0.0 : sin(idleT * 6.2831853 * 0.45);
+        float emberR = max(pearlR * 0.72 + 0.8 * breath, 2.0);
+        float softEmber = exp(-pow(dHead / emberR, 1.65)) * 0.64;
+        float emberCore = exp(-pow(dHead / max(emberR * 0.38, 1.0), 1.85)) * 0.44;
+        float emberGlow = (softEmber + emberCore) * (1.0 - smoothstep(24.0, 34.0, dHead));
+        float emberPresence = smoothstep(0.22, 0.96, rest);
+        float pearlAlpha = emberGlow * emberPresence * ((u.lightMode != 0) ? 0.50 : 0.62);
+
+        float3 pearlCol = mix(samplePalette(u, colorPhase + 0.08), float3(1.0), 0.48 * emberCore);
+        float totalWeight = max(silkAlpha + pearlAlpha, 1e-4);
+        float3 mixedCol = (col * silkAlpha + pearlCol * pearlAlpha) / totalWeight;
 
         if (u.lightMode != 0) {
-            float luma = dot(col, float3(0.2126, 0.7152, 0.0722));
-            col = clamp(mix(float3(luma), col, 1.28) * 0.90, 0.0, 1.0);
+            float luma = dot(mixedCol, float3(0.2126, 0.7152, 0.0722));
+            mixedCol = clamp(mix(float3(luma), mixedCol, 1.24) * 0.92, 0.0, 1.0);
         }
 
-        float auraGain = (u.lightMode != 0) ? 0.78 : 1.0;
         float maxAlpha = (!timed) ? ((u.lightMode != 0) ? 0.56 : 0.70) : ((u.lightMode != 0) ? 0.68 : 0.82);
-        float envelope = envIn * envOut * breathe * styleEnvelope * depthBright * backOcclusion;
-        float alpha = clamp((aura * auraGain * 0.60 + filament * 0.32 + rim * 0.78) * envelope, 0.0, maxAlpha);
+        float envelope = envIn * envOut * breathe * styleGain;
+        float alpha = clamp((silkAlpha + pearlAlpha) * envelope, 0.0, maxAlpha);
 
         if (u.edrHeadroom > 1.0) {
-            // EDR jewel specular gated primarily to the head and filament crests.
-            float3 outCol = srgbToLinear(clamp(col, 0.0, 1.0));
+            float3 outCol = srgbToLinear(clamp(mixedCol, 0.0, 1.0));
             float headroom = clamp(u.edrHeadroom, 1.0, 1.65);
-            float specularMask = clamp(rim * headCap * 0.95 + filament * 0.35, 0.0, 1.0);
+            float specularMask = clamp(rim * headCap * 0.95 + filament * 0.35 + emberCore * emberPresence * 0.45, 0.0, 1.0);
             outCol *= 1.0 + (headroom - 1.0) * specularMask;
             return float4(outCol * alpha, alpha);
         }
-        return float4(col * alpha, alpha);
+        return float4(mixedCol * alpha, alpha);
     }
 
-    fragment float4 causticFragment(VertexOut in [[stage_in]], constant Uniforms& u [[buffer(0)]]) {
-        // Three-way dispatch on the signed `notchScale` slot:
-        //   > 0  tight camera-notch halo (value = backing scale)
-        //   < 0  pointer halo (value = -backing scale, notchRect = pointer)
-        //   == 0 full-perimeter bezel wash
+    fragment float4 causticFragment(
+        VertexOut in [[stage_in]],
+        constant Uniforms& u [[buffer(0)]],
+        constant PointerTrail& trail [[buffer(1)]]
+    ) {
+        // Four-way dispatch on the signed `notchScale` slot:
+        //   <= -100 live window halo (value = -(100 + backing scale))
+        //   > 0     tight camera-notch halo (value = backing scale)
+        //   < 0     pointer halo (value = -backing scale)
+        //   == 0    full-perimeter bezel wash
+        if (u.notchScale <= -100.0) {
+            return windowFragment(in, u);
+        }
         if (u.notchScale > 0.0) {
             return notchFragment(in, u);
         }
         if (u.notchScale < 0.0) {
-            return pointerFragment(in, u);
+            return pointerFragment(in, u, trail);
         }
 
         float2 px = in.uv * u.resolution;
@@ -770,7 +1243,7 @@ enum MetalBorderAura {
 
     /// Everything a pass resolves once and the surface factory, the loop and the
     /// hot-plug rebuild all share, plus the lazily compiled EDR pipeline.
-    private final class RenderEnvironment {
+    final class RenderEnvironment {
         let device: MTLDevice
         let queue: MTLCommandQueue
         let vertexFunction: MTLFunction
@@ -821,20 +1294,33 @@ enum MetalBorderAura {
 
     static func render(palette: [RGB], options: ScreenEdgeGlowActuator.Options) -> Bool {
         guard !palette.isEmpty else { return false }
-        guard let environment = makeEnvironment(palette: palette, options: options) else { return false }
+        guard let environment = prepareEnvironment(palette: palette, options: options) else { return false }
+        let surfaces = options.resolvedSurfaces
 
         // A window-locked halo is the one mode that does not need a full display:
         // it frames the agent's own window wherever it happens to be.
         let selected = DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display)
             .filter { $0.frame.width > 1 && $0.frame.height > 1 }
 
-        guard options.display == .window || !selected.isEmpty else {
+        guard options.display == .window || surfaces.contains(.window) || !selected.isEmpty else {
             PulseLog.warn("metal: no drawable screens; falling back to aurora")
             return false
         }
 
+        // Resolve the tracked window once per cue. A host-pinned identity (Agent
+        // Lume.app) may fall back to the frontmost qualifying window; a hook keeps
+        // the ancestor / AGENT_LUME_WINDOW_PID walk it has always used.
+        let windowTarget = surfaces.contains(.window) ? resolveTrackedWindow(options) : nil
+
         let buildItems: () -> [RenderItem] = {
-            buildSurfaces(environment, display: options.display, shape: options.shape, hold: options.hold)
+            buildSurfaces(
+                environment,
+                display: options.display,
+                shape: options.shape,
+                hold: options.hold,
+                surfaces: options.surfaces,
+                windowTarget: windowTarget
+            )
         }
 
         let items = buildItems()
@@ -844,7 +1330,16 @@ enum MetalBorderAura {
             return false
         }
 
+        // One tracker for the whole cue: the window identity resolved here is the
+        // one every rebuilt surface keeps following.
+        let windowTracker = windowTarget.flatMap { target in
+            target.isTrackable ? WindowTracker(windowID: target.windowID) : nil
+        }
+
         let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
+        // Every pointer surface flows fluidly with and around the live cursor,
+        // however many other surfaces share the cue.
+        let tracksPointer = surfaces.contains(.pointer) && options.display != .window
         let loop = RenderLoop(
             items: items,
             queue: environment.queue,
@@ -859,9 +1354,9 @@ enum MetalBorderAura {
             lightMode: environment.lightMode,
             hapticsEnabled: environment.hapticsEnabled,
             palette: blendedPalette(paddedPalette(palette), approvedPalette()),
-            rebuildItems: (options.hold || (options.shape == .pointer && options.display != .window)) ? buildItems : nil,
-            // Every pointer aura flows fluidly with and around the live cursor.
-            trackPointer: options.shape == .pointer && options.display != .window
+            rebuildItems: (options.hold || tracksPointer) ? buildItems : nil,
+            trackPointer: tracksPointer,
+            windowTracker: windowTracker
         )
 
         // A display hot-plug during a long `--hold` must rebuild surfaces without
@@ -879,7 +1374,10 @@ enum MetalBorderAura {
 
     /// Device, shader library and SDR pipeline, resolved once. Any failure logs and
     /// returns nil so the caller falls back to the CoreAnimation aurora border.
-    private static func makeEnvironment(
+    ///
+    /// Internal so the asynchronous `LumePlaybackController` can prepare exactly
+    /// the same environment without going through the blocking render loop.
+    static func prepareEnvironment(
         palette: [RGB],
         options: ScreenEdgeGlowActuator.Options
     ) -> RenderEnvironment? {
@@ -932,50 +1430,105 @@ enum MetalBorderAura {
         )
     }
 
-    /// Resolves the screens and builds one overlay surface per display. Called once
-    /// up front and again after a mid-`--hold` display change.
-    private static func buildSurfaces(
+    /// Composes one overlay surface set for a cue.
+    ///
+    /// A `nil` or empty `surfaces` list reproduces the v1.5.0 single-surface
+    /// mapping exactly (`.window` paints the window halo, otherwise `shape` paints
+    /// every selected screen). A non-empty list composes every requested surface
+    /// into the same `[RenderItem]` array, so `[.notch, .pointer]` paints the
+    /// camera halo and the cursor ribbon as one gesture. Called once up front and
+    /// again after a mid-`--hold` display change.
+    static func buildSurfaces(
         _ environment: RenderEnvironment,
         display: DisplayTarget,
         shape: AuraShape,
-        hold: Bool
+        hold: Bool,
+        surfaces: [AuraSurface]? = nil,
+        windowTarget: WindowLocator.TrackedWindow? = nil
     ) -> [RenderItem] {
-        if display == .window {
-            return buildWindowSurface(environment)
-        }
-        if shape == .pointer {
-            return buildPointerSurface(environment, hold: hold)
-        }
-        let screens = DisplayTarget.selectScreens(from: NSScreen.screens, target: display)
-            .filter { $0.frame.width > 1 && $0.frame.height > 1 }
-        let profiles = screens.map { (screen: $0, profile: DisplayProfile.from(screen: $0)) }
+        var requested = AuraSurface.resolved(surfaces, display: display, shape: shape)
+        var items: [RenderItem] = []
 
-        ensureEDRPipeline(environment, needsEDR: profiles.contains { $0.profile.usesEDR })
+        if requested == [.window] {
+            let windowItems = buildWindowSurface(environment, target: windowTarget)
+            if !windowItems.isEmpty { return windowItems }
+            // No ancestor window to lock onto: the perimeter bezel is the same
+            // graceful degradation the single-surface `.window` target uses.
+            requested = [.bezel]
+        } else if requested.contains(.window) {
+            items += buildWindowSurface(environment, target: windowTarget)
+        }
+        if requested.contains(.pointer) {
+            items += buildPointerSurface(environment, hold: hold)
+        }
 
-        return profiles.map { entry in
-            if shape == .notch,
-               let layout = NotchSurfaceLayout.resolve(screenFrame: entry.screen.frame, profile: entry.profile) {
-                return makeRenderItem(
+        let profiles = selectedProfiles(display: display)
+        let paintsPerimeter = requested.contains(.bezel) || requested.contains(.notch)
+        if paintsPerimeter {
+            ensureEDRPipeline(environment, needsEDR: profiles.contains { $0.profile.usesEDR })
+        }
+        for entry in profiles {
+            let plan = AuraSurface.planned(requested, hasNotch: entry.profile.notch.isPresent)
+            for surface in plan {
+                if let item = makePerScreenItem(
                     environment,
-                    frame: layout.frame,
-                    profile: layout.profile,
-                    level: .statusBar,
-                    notchScale: Float(layout.profile.backingScaleFactor),
-                    screenFrame: entry.screen.frame
-                )
+                    surface: surface,
+                    screen: entry.screen,
+                    profile: entry.profile
+                ) {
+                    items.append(item)
+                }
             }
-            // `--shape bezel`, or a display with no notch: full-screen bezel surface.
+        }
+        return items
+    }
+
+    /// Every drawable screen the display target selects, with its profile resolved
+    /// once per build (a rebuild resolves it again, so hot-plug changes are seen).
+    private static func selectedProfiles(
+        display: DisplayTarget
+    ) -> [(screen: NSScreen, profile: DisplayProfile)] {
+        DisplayTarget.selectScreens(from: NSScreen.screens, target: display)
+            .filter { $0.frame.width > 1 && $0.frame.height > 1 }
+            .map { (screen: $0, profile: DisplayProfile.from(screen: $0)) }
+    }
+
+    /// One surface on one screen. `.bezel` covers the whole display; `.notch` is
+    /// the tight camera-housing window. `.pointer` and `.window` are resolved once
+    /// for the whole set, so they return nil here.
+    private static func makePerScreenItem(
+        _ environment: RenderEnvironment,
+        surface: AuraSurface,
+        screen: NSScreen,
+        profile: DisplayProfile
+    ) -> RenderItem? {
+        switch surface {
+        case .notch:
+            guard let layout = NotchSurfaceLayout.resolve(screenFrame: screen.frame, profile: profile) else {
+                return nil
+            }
             return makeRenderItem(
                 environment,
-                frame: entry.screen.frame,
-                profile: entry.profile,
-                notchScale: 0,
-                screenFrame: entry.screen.frame
+                frame: layout.frame,
+                profile: layout.profile,
+                level: .statusBar,
+                notchScale: Float(layout.profile.backingScaleFactor),
+                screenFrame: screen.frame
             )
+        case .bezel:
+            return makeRenderItem(
+                environment,
+                frame: screen.frame,
+                profile: profile,
+                notchScale: 0,
+                screenFrame: screen.frame
+            )
+        case .pointer, .window:
+            return nil
         }
     }
 
-    /// Stationary full-screen Metal surfaces for `--shape pointer` (one per
+    /// Stationary full-screen Metal surfaces for the `.pointer` surface (one per
     /// active display). Because the windows NEVER call `setFrameOrigin`, there
     /// is zero AppKit-vs-Metal swapchain tear at 120 Hz, and the cursor glides
     /// smoothly across monitors without rebuilding; pixels outside the cursor's
@@ -997,50 +1550,66 @@ enum MetalBorderAura {
                 windowFrame: entry.screen.frame,
                 scale: entry.profile.backingScaleFactor
             )
-            return makeRenderItem(
+            // Seed the trail with the cursor's own calm pearl, so even a surface
+            // that is never re-tracked this frame draws one honest point (the
+            // tracker overwrites this on the first real frame).
+            var item = makeRenderItem(
                 environment,
                 frame: entry.screen.frame,
                 profile: entry.profile,
                 level: .statusBar,
                 notchVector: vector,
                 notchScale: -Float(entry.profile.backingScaleFactor),
+                cornerRadiusOverride: 0,
                 screenFrame: entry.screen.frame
             )
+            item.pointerTrail = PointerPathHistory(point: pointer).buildBuffer(screenFrame: entry.screen.frame)
+            return item
         }
     }
 
-    /// One floating halo window, sized and positioned to the calling agent's own
-    /// window. Empty when no ancestor owns a qualifying on-screen window, which
-    /// lets `ScreenEdgeGlowActuator` fall back to `.cursor`.
-    private static func buildWindowSurface(_ environment: RenderEnvironment) -> [RenderItem] {
-        guard let frame = WindowLocator.resolveTargetWindowFrame(),
-              frame.width > 1, frame.height > 1 else {
+    /// Stationary full-screen Metal surfaces for the `.window` surface, one per
+    /// active display. The tracked window's geometry rides in the uniform every
+    /// frame, so the halo follows drags, resizes and display crossings at 120 Hz
+    /// with zero `setFrameOrigin` and therefore zero AppKit/Metal swapchain tear.
+    ///
+    /// Empty when no window resolves, which lets the single-surface `.window`
+    /// target fall back to the bezel exactly as it always has.
+    private static func buildWindowSurface(
+        _ environment: RenderEnvironment,
+        target: WindowLocator.TrackedWindow? = nil
+    ) -> [RenderItem] {
+        guard let tracked = target ?? WindowLocator.resolveTargetWindow(),
+              tracked.frameAppKit.width > 1, tracked.frameAppKit.height > 1 else {
             PulseLog.debug("metal: no ancestor window to lock onto")
             return []
         }
-        guard let screen = NSScreen.screens.first(where: { $0.frame.intersects(frame) }) else {
+        let screens = NSScreen.screens.filter { $0.frame.width > 1 && $0.frame.height > 1 }
+        guard !screens.isEmpty else {
+            PulseLog.warn("metal: no screens for the window halo; falling back to aurora")
             return []
         }
-        // Borrow the host display's EDR range and refresh ceiling, but keep the
-        // halo's own geometry: no notch, and a soft 12 pt glass radius.
-        let base = DisplayProfile.from(screen: screen)
-        let scale = base.backingScaleFactor
-        let profile = DisplayProfile(
-            resolutionPx: CGSize(width: frame.width * scale, height: frame.height * scale),
-            backingScaleFactor: scale,
-            cornerRadiusPx: Float(12.0 * scale),
-            notch: .none,
-            edrHeadroom: base.edrHeadroom,
-            maxFramesPerSecond: base.maxFramesPerSecond
-        )
-        ensureEDRPipeline(environment, needsEDR: profile.usesEDR)
-        return [makeRenderItem(
-            environment,
-            frame: frame,
-            profile: profile,
-            level: .floating,
-            screenFrame: screen.frame
-        )]
+        let profiles = screens.map { (screen: $0, profile: DisplayProfile.from(screen: $0)) }
+        ensureEDRPipeline(environment, needsEDR: profiles.contains { $0.profile.usesEDR })
+        return profiles.map { entry in
+            let scale = entry.profile.backingScaleFactor
+            // A live window is 12 pt of macOS glass, not the display's own corner.
+            let vector = WindowSurfaceLayout.shaderVector(
+                windowFrameAppKit: tracked.frameAppKit,
+                screenFrameAppKit: entry.screen.frame,
+                scale: scale
+            )
+            return makeRenderItem(
+                environment,
+                frame: entry.screen.frame,
+                profile: entry.profile,
+                level: .floating,
+                notchVector: vector,
+                notchScale: MetalAuraLayout.windowTrackingScale(backingScale: scale),
+                cornerRadiusOverride: Float(12.0 * scale),
+                screenFrame: entry.screen.frame
+            )
+        }
     }
 
     private static func ensureEDRPipeline(_ environment: RenderEnvironment, needsEDR: Bool) {
@@ -1067,6 +1636,7 @@ enum MetalBorderAura {
         level: NSWindow.Level = .statusBar,
         notchVector: SIMD4<Float>? = nil,
         notchScale: Float = 0,
+        cornerRadiusOverride: Float? = nil,
         screenFrame: CGRect? = nil
     ) -> RenderItem {
         let useEDR = profile.usesEDR && environment.edrPipeline != nil
@@ -1099,7 +1669,7 @@ enum MetalBorderAura {
             window: window,
             layer: metalLayer,
             pipeline: pipeline,
-            cornerRadiusPx: profile.cornerRadiusPx,
+            cornerRadiusPx: cornerRadiusOverride ?? profile.cornerRadiusPx,
             notchVector: notchVector ?? profile.notch.uniformVector,
             notchScale: notchScale,
             edrHeadroom: useEDR ? profile.edrHeadroom : 1.0,
@@ -1112,7 +1682,7 @@ enum MetalBorderAura {
     }
 
     /// The palette repeated to fill the shader's eight `float4` slots.
-    private static func paddedPalette(_ palette: [RGB]) -> [SIMD4<Float>] {
+    static func paddedPalette(_ palette: [RGB]) -> [SIMD4<Float>] {
         (0..<8).map { idx -> SIMD4<Float> in
             let rgb = palette[idx % palette.count]
             return SIMD4<Float>(Float(rgb.r), Float(rgb.g), Float(rgb.b), 1.0)
@@ -1181,6 +1751,202 @@ enum MetalBorderAura {
         loop.closeAllWindows()
     }
 
+    // MARK: - Frame rendering
+
+    /// Everything one frame needs that stays constant for a whole pass. Shared by
+    /// the blocking render loop and the asynchronous playback controller, so the
+    /// `CausticUniforms` payload is written in exactly one place.
+    struct FrameContext {
+        let queue: MTLCommandQueue
+        let startTime: CFTimeInterval
+        let shaderDuration: Float
+        let reduceMotion: Bool
+        let lightMode: Bool
+        let motionStyle: AuraMotionStyle
+        let palette: (Float) -> [SIMD4<Float>]
+    }
+
+    /// Real-path cursor recorder for every pointer surface. Shared by both
+    /// drivers so a pointer halo feels identical however the cue was started.
+    ///
+    /// One `PointerPathHistory` instance carries the de-jittered head, the last
+    /// 24 real samples, the silk relaxation and the two damped scalars; this
+    /// class only samples the cursor at the display cadence, converts the path
+    /// into each display's own point space and writes the fixed 416-byte payload.
+    final class PointerTracker {
+        private var history = PointerPathHistory()
+        private var lastTrailTime: CFTimeInterval = 0
+        private var started = false
+
+        /// Samples the cursor once per frame and rewrites every pointer item's
+        /// trail payload in place. Only pointer-mode surfaces are touched, so
+        /// notch, bezel and live-window items are never disturbed.
+        func update(items: inout [RenderItem], now: CFTimeInterval, reduceMotion: Bool) {
+            let pointer = NSEvent.mouseLocation
+            let dt = (lastTrailTime > 0) ? max(0.0, min(now - lastTrailTime, 0.1)) : (1.0 / 120.0)
+            lastTrailTime = now
+            if !started {
+                history.reset(to: pointer)
+                started = true
+            }
+            if reduceMotion {
+                history.reset(to: pointer)
+            } else {
+                history.advance(to: pointer, dt: dt)
+            }
+
+            for index in items.indices where MetalAuraLayout.mode(forNotchScale: items[index].notchScale) == .pointer {
+                let scale = CGFloat(max(1.0, -items[index].notchScale))
+                // Legacy slot kept in lockstep for the CA fallback and for
+                // surface-composition tests: live tip plus the oldest sample.
+                items[index].notchVector = PointerSurfaceLayout.shaderVector(
+                    pointerPoint: history.head,
+                    trailPoint: history.tail,
+                    windowFrame: items[index].screenFrame,
+                    scale: scale
+                )
+                items[index].cornerRadiusPx = 0
+                items[index].pointerTrail = history.buildBuffer(screenFrame: items[index].screenFrame)
+            }
+        }
+    }
+
+    /// Follows one tracked window for the life of a cue.
+    ///
+    /// One `CGWindowListCopyWindowInfo(.optionIncludingWindow)` query per frame
+    /// (~0.08 ms) feeds the pure `WindowFrameSmoother`, whose 14 ms time constant
+    /// erases one-frame window-server quantisation while staying inside one 120 Hz
+    /// refresh of the real window. The geometry lands in each display's
+    /// `notchRect`; a minimized, closed, hidden or Space-switched window ramps
+    /// `visibility` to 0 over 140 ms so the halo dissolves instead of freezing as
+    /// a ghost rectangle.
+    final class WindowTracker {
+        let windowID: CGWindowID
+        private var smoother = WindowFrameSmoother()
+        private var lastSampleTime: CFTimeInterval = 0
+
+        init(windowID: CGWindowID) {
+            self.windowID = windowID
+        }
+
+        /// True for a surface in live-window mode (`notchScale <= -100`).
+        static func isWindowItem(_ item: RenderItem) -> Bool {
+            MetalAuraLayout.mode(forNotchScale: item.notchScale) == .window
+        }
+
+        /// Samples the window once per frame and rewrites every window item's
+        /// payload in place. Pointer, notch and bezel items are never touched.
+        func update(items: inout [RenderItem], now: CFTimeInterval) {
+            guard items.contains(where: WindowTracker.isWindowItem) else { return }
+            let dt: TimeInterval
+            if lastSampleTime > 0 {
+                dt = max(0.0, min(now - lastSampleTime, 0.1))
+            } else {
+                dt = 1.0 / 120.0
+            }
+            lastSampleTime = now
+
+            let frame = smoother.advance(target: WindowLocator.liveWindowFrame(for: windowID), dt: dt)
+            let visibility = smoother.visibility
+            for index in items.indices where WindowTracker.isWindowItem(items[index]) {
+                let screenFrame = items[index].screenFrame
+                let overlaps = frame.map {
+                    WindowSurfaceLayout.intersectsScreen(windowFrameAppKit: $0, screenFrameAppKit: screenFrame)
+                } ?? false
+                let scale = MetalAuraLayout.windowBackingScale(fromNotchScale: items[index].notchScale)
+                if let frame, overlaps {
+                    items[index].notchVector = WindowSurfaceLayout.shaderVector(
+                        windowFrameAppKit: frame,
+                        screenFrameAppKit: screenFrame,
+                        scale: scale,
+                        visibility: visibility
+                    )
+                } else {
+                    items[index].notchVector = SIMD4<Float>(0, 0, 0, 0)
+                }
+                items[index].visibility = visibility
+            }
+        }
+    }
+
+    /// Resolves the window a `.window` surface frames, honouring `targetWindowID`.
+    ///
+    /// `nil` keeps the CLI's ancestor / `AGENT_LUME_WINDOW_PID` resolution. A host
+    /// (Agent Lume.app) can pin an exact `CGWindowID`; passing `kCGNullWindowID`
+    /// asks for the frontmost qualifying window instead — that is how an agent URL
+    /// frames the user's active editor without needing Accessibility permission.
+    static func resolveTrackedWindow(
+        _ options: ScreenEdgeGlowActuator.Options
+    ) -> WindowLocator.TrackedWindow? {
+        ScreenEdgeGlowActuator.resolvedWindowTarget(options)
+    }
+
+    /// Draws one surface's frame. `alpha` is the window-level dissolve (1 while
+    /// playing), `mix` blends crimson to greenlight, and `greenlightTime` stays
+    /// negative until an approval morph starts.
+    static func drawFrame(
+        _ item: RenderItem,
+        context: FrameContext,
+        now: CFTimeInterval,
+        mix: Float = 0,
+        alpha: CGFloat = 1,
+        greenlightTime: Float = -1
+    ) {
+        item.window.alphaValue = alpha
+        guard let drawable = item.layer.nextDrawable(),
+              let cmdBuf = context.queue.makeCommandBuffer() else { return }
+
+        let size = item.layer.drawableSize
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = drawable.texture
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].storeAction = .store
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return }
+
+        let colors = context.palette(mix)
+        // During the approval morph the shader takes over the choreography:
+        // style 3 plus a live greenlight clock drives the emerald crest.
+        let style: Int32 = greenlightTime >= 0 ? AuraMotionStyle.greenlight.rawValue : context.motionStyle.rawValue
+        // A dissolving window rides in on the sign of `edrHeadroom`: negative
+        // means "fade, and -value is the visibility". EDR lift is parked while a
+        // window is fading, which keeps the 192-byte layout untouched.
+        let edrHeadroom: Float
+        if WindowTracker.isWindowItem(item), item.visibility < 0.999 {
+            edrHeadroom = -max(item.visibility, 0.001)
+        } else {
+            edrHeadroom = item.edrHeadroom
+        }
+        var uniforms = CausticUniforms(
+            resolution: SIMD2<Float>(Float(size.width), Float(size.height)),
+            time: Float(now - context.startTime),
+            duration: context.shaderDuration,
+            colorCount: item.colorCount,
+            reduceMotion: context.reduceMotion ? 1 : 0,
+            edrHeadroom: edrHeadroom,
+            cornerRadius: item.cornerRadiusPx,
+            notchRect: item.notchVector,
+            motionStyle: style,
+            lightMode: context.lightMode ? 1 : 0,
+            greenlightTime: greenlightTime,
+            notchScale: item.notchScale,
+            c0: colors[0], c1: colors[1], c2: colors[2], c3: colors[3],
+            c4: colors[4], c5: colors[5], c6: colors[6], c7: colors[7]
+        )
+        encoder.setRenderPipelineState(item.pipeline)
+        encoder.setFragmentBytes(&uniforms, length: MetalAuraLayout.uniformsStride, index: 0)
+        // The real-path trail rides beside the 192-byte uniform block. Non-pointer
+        // surfaces carry an empty buffer, which the shader never reads.
+        var trail = item.pointerTrail
+        encoder.setFragmentBytes(&trail, length: MetalAuraLayout.pointerTrailStride, index: 1)
+        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+        encoder.endEncoding()
+
+        cmdBuf.present(drawable)
+        cmdBuf.commit()
+    }
+
     // MARK: - Frame pacing
 
     /// Main-thread render clock. Drives every surface from per-surface display
@@ -1213,6 +1979,8 @@ enum MetalBorderAura {
         /// Whether every frame re-reads `NSEvent.mouseLocation` to drive the
         /// pointer halo (`--shape pointer --hold` only).
         let trackPointer: Bool
+        /// Follows the `.window` surface's tracked `CGWindowID` every frame.
+        let windowTracker: WindowTracker?
 
         private var fadeStart: CFTimeInterval?
         private var approved = false
@@ -1232,8 +2000,7 @@ enum MetalBorderAura {
         /// stall detection so it never duplicates live display-link work.
         private var lastFrameTime: CFTimeInterval = 0
         /// Smoothed trailing cursor position (global AppKit pt) for the liquid wake.
-        private var trailPointer: CGPoint?
-        private var lastTrailTime: CFTimeInterval = 0
+        private let pointerTracker = PointerTracker()
 
         init(
             items: [RenderItem],
@@ -1250,7 +2017,8 @@ enum MetalBorderAura {
             hapticsEnabled: Bool,
             palette: @escaping (Float) -> [SIMD4<Float>],
             rebuildItems: (() -> [RenderItem])? = nil,
-            trackPointer: Bool = false
+            trackPointer: Bool = false,
+            windowTracker: WindowTracker? = nil
         ) {
             self.items = items
             self.queue = queue
@@ -1267,6 +2035,7 @@ enum MetalBorderAura {
             self.palette = palette
             self.rebuildItems = rebuildItems
             self.trackPointer = trackPointer
+            self.windowTracker = windowTracker
         }
 
         deinit {
@@ -1306,12 +2075,7 @@ enum MetalBorderAura {
 
         /// Closes every live surface, using the current (possibly rebuilt) set.
         func closeAllWindows() {
-            for item in items {
-                item.window.alphaValue = 0
-                item.window.orderOut(nil)
-                item.window.contentView = nil
-                item.window.close()
-            }
+            MetalBorderAura.closeWindows(items)
             items = []
         }
 
@@ -1348,14 +2112,12 @@ enum MetalBorderAura {
             teardownLinks = nil
             linkTargets.removeAll()
 
-            for item in items {
-                item.window.alphaValue = 0
-                item.window.orderOut(nil)
-                item.window.contentView = nil
-                item.window.close()
-            }
+            MetalBorderAura.closeWindows(items)
 
             items = rebuildItems()
+            // Re-apply live window geometry immediately: a rebuilt surface starts
+            // from a snapshot and must not flash at the window's old position.
+            updateWindowTracking(now: CACurrentMediaTime())
             if #available(macOS 14.0, *) {
                 attachLinks()
             }
@@ -1369,25 +2131,15 @@ enum MetalBorderAura {
         /// Zero `setFrameOrigin`, zero swapchain desync at 120 Hz.
         private func updatePointerTracking(now: CFTimeInterval) {
             guard trackPointer else { return }
-            let pointer = NSEvent.mouseLocation
-            let dt = (lastTrailTime > 0) ? max(0.0, min(now - lastTrailTime, 0.1)) : (1.0 / 120.0)
-            lastTrailTime = now
-            let trail: CGPoint
-            if let current = trailPointer, !reduceMotion {
-                trail = PointerSurfaceLayout.stepTrail(current: current, target: pointer, dt: dt)
-            } else {
-                trail = pointer
-            }
-            trailPointer = trail
+            pointerTracker.update(items: &items, now: now, reduceMotion: reduceMotion)
+        }
 
-            for index in items.indices where items[index].notchScale < 0 {
-                items[index].notchVector = PointerSurfaceLayout.shaderVector(
-                    pointerPoint: pointer,
-                    trailPoint: trail,
-                    windowFrame: items[index].screenFrame,
-                    scale: CGFloat(-items[index].notchScale)
-                )
-            }
+        /// Samples the tracked window once per frame and rewrites every window
+        /// surface with its smoothed, display-local geometry. Also the only place
+        /// the 140 ms disappear-fade is advanced, so a minimized or closed window
+        /// dissolves instead of freezing as a ghost rectangle.
+        private func updateWindowTracking(now: CFTimeInterval) {
+            windowTracker?.update(items: &items, now: now)
         }
 
         /// Safety net: always enforces the hard deadline, and only renders when the
@@ -1413,6 +2165,7 @@ enum MetalBorderAura {
         @discardableResult
         func tick(surfaceIndex: Int, now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
             updatePointerTracking(now: now)
+            updateWindowTracking(now: now)
             rebuildIfNeeded()
             guard !isFinished else { return true }
             lastFrameTime = now
@@ -1428,6 +2181,7 @@ enum MetalBorderAura {
         @discardableResult
         func tickAll(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
             updatePointerTracking(now: now)
+            updateWindowTracking(now: now)
             rebuildIfNeeded()
             guard !isFinished else { return true }
             lastFrameTime = now
@@ -1514,6 +2268,18 @@ enum MetalBorderAura {
 
         // MARK: Drawing
 
+        private var frameContext: FrameContext {
+            FrameContext(
+                queue: queue,
+                startTime: startTime,
+                shaderDuration: shaderDuration,
+                reduceMotion: reduceMotion,
+                lightMode: lightMode,
+                motionStyle: motionStyle,
+                palette: palette
+            )
+        }
+
         private func draw(
             _ item: RenderItem,
             now: CFTimeInterval,
@@ -1521,46 +2287,14 @@ enum MetalBorderAura {
             alpha: CGFloat,
             greenlightTime: Float
         ) {
-            item.window.alphaValue = alpha
-            guard let drawable = item.layer.nextDrawable(),
-                  let cmdBuf = queue.makeCommandBuffer() else { return }
-
-            let size = item.layer.drawableSize
-            let pass = MTLRenderPassDescriptor()
-            pass.colorAttachments[0].texture = drawable.texture
-            pass.colorAttachments[0].loadAction = .clear
-            pass.colorAttachments[0].storeAction = .store
-            pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-
-            guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return }
-
-            let colors = palette(mix)
-            // During the approval morph the shader takes over the choreography:
-            // style 3 plus a live greenlight clock drives the emerald crest.
-            let style: Int32 = greenlightTime >= 0 ? AuraMotionStyle.greenlight.rawValue : motionStyle.rawValue
-            var uniforms = CausticUniforms(
-                resolution: SIMD2<Float>(Float(size.width), Float(size.height)),
-                time: Float(now - startTime),
-                duration: shaderDuration,
-                colorCount: item.colorCount,
-                reduceMotion: reduceMotion ? 1 : 0,
-                edrHeadroom: item.edrHeadroom,
-                cornerRadius: item.cornerRadiusPx,
-                notchRect: item.notchVector,
-                motionStyle: style,
-                lightMode: lightMode ? 1 : 0,
-                greenlightTime: greenlightTime,
-                notchScale: item.notchScale,
-                c0: colors[0], c1: colors[1], c2: colors[2], c3: colors[3],
-                c4: colors[4], c5: colors[5], c6: colors[6], c7: colors[7]
+            MetalBorderAura.drawFrame(
+                item,
+                context: frameContext,
+                now: now,
+                mix: mix,
+                alpha: alpha,
+                greenlightTime: greenlightTime
             )
-            encoder.setRenderPipelineState(item.pipeline)
-            encoder.setFragmentBytes(&uniforms, length: MetalAuraLayout.uniformsStride, index: 0)
-            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
-            encoder.endEncoding()
-
-            cmdBuf.present(drawable)
-            cmdBuf.commit()
         }
     }
 
@@ -1582,6 +2316,17 @@ enum MetalBorderAura {
     }
 
     // MARK: - Overlay plumbing
+
+    /// Tears a surface set down without leaving a visible frame behind. Shared by
+    /// the blocking loop, its hot-plug rebuild and the playback controller.
+    static func closeWindows(_ items: [RenderItem]) {
+        for item in items {
+            item.window.alphaValue = 0
+            item.window.orderOut(nil)
+            item.window.contentView = nil
+            item.window.close()
+        }
+    }
 
     private static func makeOverlayWindow(
         frame: CGRect,
@@ -1609,7 +2354,8 @@ enum MetalBorderAura {
         return window
     }
 
-    private static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+    /// Apple-style smoothstep, shared with the playback controller's dissolve.
+    static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
         let t = max(0.0, min(1.0, (x - edge0) / max(edge1 - edge0, 0.0001)))
         return t * t * (3.0 - 2.0 * t)
     }

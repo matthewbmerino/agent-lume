@@ -359,6 +359,11 @@ public struct PulseConfig: Codable, Equatable {
     /// Optical surface: `bezel` (full perimeter) or `notch` (camera halo).
     /// Optional so a v1.4.0 config without the key keeps decoding untouched.
     public var shape: AuraShape?
+    /// Composited optical surfaces, e.g. `["notch", "pointer"]`. Optional so every
+    /// existing config without the key decodes and paints byte-for-byte as before.
+    public var surfaces: [AuraSurface]?
+    /// Per-cue surface overrides keyed by preset name (`{"claude": ["window"]}`).
+    public var eventSurfaces: [String: [AuraSurface]]?
 
     public init(
         version: Int = 1,
@@ -368,7 +373,9 @@ public struct PulseConfig: Codable, Equatable {
         revisit: RevisitConfig? = nil,
         awake: AwakeConfig? = nil,
         haptics: Bool? = nil,
-        shape: AuraShape? = nil
+        shape: AuraShape? = nil,
+        surfaces: [AuraSurface]? = nil,
+        eventSurfaces: [String: [AuraSurface]]? = nil
     ) {
         self.version = version
         self.presets = presets
@@ -378,6 +385,8 @@ public struct PulseConfig: Codable, Equatable {
         self.awake = awake
         self.haptics = haptics
         self.shape = shape
+        self.surfaces = surfaces
+        self.eventSurfaces = eventSurfaces
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -389,6 +398,8 @@ public struct PulseConfig: Codable, Equatable {
         case awake
         case haptics
         case shape
+        case surfaces
+        case eventSurfaces
     }
 
     /// A typo in one of the v1.2 keys must not silently discard the user's whole preset
@@ -407,6 +418,8 @@ public struct PulseConfig: Codable, Equatable {
         awake = try? container.decodeIfPresent(AwakeConfig.self, forKey: .awake)
         haptics = try? container.decodeIfPresent(Bool.self, forKey: .haptics)
         shape = try? container.decodeIfPresent(AuraShape.self, forKey: .shape)
+        surfaces = try? container.decodeIfPresent([AuraSurface].self, forKey: .surfaces)
+        eventSurfaces = try? container.decodeIfPresent([String: [AuraSurface]].self, forKey: .eventSurfaces)
     }
 
     // MARK: Resolved values (v1.1.0 configs lack the new keys entirely)
@@ -438,6 +451,35 @@ public struct PulseConfig: Codable, Equatable {
 
     /// Optical surface: unset means the classic full-perimeter bezel wash.
     public var resolvedShape: AuraShape { shape ?? AuraShape.defaultShape }
+
+    /// The surfaces a cue should paint, resolved without touching AppKit.
+    ///
+    /// Precedence, highest first:
+    /// 1. the per-cue entry in `eventSurfaces` (keyed by canonical preset name),
+    /// 2. the global `surfaces` list,
+    /// 3. the v1.5.0 `display`/`shape` pair — `.window` paints the window halo,
+    ///    any other display paints `resolvedShape`.
+    ///
+    /// A config that predates `surfaces` therefore resolves to exactly the one
+    /// silhouette it painted before.
+    public func resolvedSurfaces(forEvent event: String? = nil) -> [AuraSurface] {
+        if let event {
+            let key = Preset.canonicalName(event)
+            if let scoped = eventSurfaces?[key], !scoped.isEmpty {
+                return AuraSurface.deduped(scoped)
+            }
+            if let exact = eventSurfaces?[event], !exact.isEmpty {
+                return AuraSurface.deduped(exact)
+            }
+        }
+        if let surfaces, !surfaces.isEmpty {
+            return AuraSurface.deduped(surfaces)
+        }
+        if resolvedDisplay == .window {
+            return [.window]
+        }
+        return [AuraSurface(shape: resolvedShape)]
+    }
 
     public static var defaultConfig: PulseConfig {
         var presets: [String: PresetOverride] = [:]
@@ -509,6 +551,11 @@ public struct PulseConfig: Codable, Equatable {
         merged.awake = AwakeConfig.merge(base: base.awake, user: user.awake)
         if let haptics = user.haptics { merged.haptics = haptics }
         if let shape = user.shape { merged.shape = shape }
+        // A user surface list replaces the base wholesale: surfaces are one
+        // composed signal, not a keyed table, so partial merging would paint a
+        // set the user never asked for.
+        if let surfaces = user.surfaces { merged.surfaces = surfaces }
+        if let eventSurfaces = user.eventSurfaces { merged.eventSurfaces = eventSurfaces }
         return merged
     }
 

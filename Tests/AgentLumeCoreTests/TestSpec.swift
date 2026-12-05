@@ -18,4 +18,8 @@ public enum TestSpec {
         + renderingAndCoordinatorCases
         + notchShapeCases
         + pointerShapeCases
+        + pointerKinematicsCases
+        + surfaceCompositionCases
+        + liveWindowTrackingCases
+        + focusDismissCases
 }

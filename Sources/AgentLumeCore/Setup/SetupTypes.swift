@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
+
 // MARK: - Agents
 
 /// AI coding agents agent-lume can wire itself into.

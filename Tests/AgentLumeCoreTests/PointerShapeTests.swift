@@ -266,7 +266,7 @@ extension TestSpec {
             let source = MetalAuraLayout.causticShaderSource
             t.expect(source.contains("float4 pointerFragment(VertexOut in"), "a dedicated pointer helper exists")
             t.expect(source.contains("u.notchScale < 0.0"), "causticFragment dispatches to the pointer shader on a negative scale")
-            t.expect(source.contains("return pointerFragment(in, u);"), "the dispatch actually calls the helper")
+            t.expect(source.contains("return pointerFragment(in, u, trail);"), "the dispatch actually calls the helper with the trail")
             t.expect(source.contains("0 bezel, <0 pointer halo"), "the MSL struct documents the negative-scale contract")
 
             guard let start = source.range(of: "float4 pointerFragment(VertexOut in"),
@@ -279,7 +279,10 @@ extension TestSpec {
             t.expect(source.contains("float2 projectQuadBezier("), "the pointer ribbon uses analytic quadratic Bezier projection")
             t.expect(body.contains("projectQuadBezier("), "pointerFragment evaluates the single continuous ribbon")
             t.expect(body.contains("causticWave"), "pointerFragment shares liquid caustic DNA with bezel and notch")
-            t.expect(body.contains("backOcclusion"), "pointerFragment applies subtle 3D depth behind the arrow")
+            t.expect(
+                !body.contains("backOcclusion") && body.contains("silkArcFade"),
+                "pointerFragment cuts no circular donut and gates the ribbon on arc length"
+            )
             t.expect(!body.contains("atan2("), "pointerFragment has zero atan2 branch cuts")
 
             // Every smoothstep must keep edge0 < edge1.

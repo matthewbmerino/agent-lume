@@ -4,6 +4,10 @@ import IOKit
 import IOKit.ps
 import IOKit.pwr_mgt
 
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
+
 // MARK: - Power state
 
 /// Battery / AC reading used to decide when keep-awake must back off.

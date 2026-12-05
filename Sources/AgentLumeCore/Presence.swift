@@ -3,69 +3,9 @@ import AppKit
 import CoreGraphics
 import Darwin
 
-// MARK: - Display targeting
-
-/// Which display(s) an aura paints on.
-public enum DisplayTarget: String, Codable, Equatable, CaseIterable {
-    case all
-    case cursor
-    case main
-    /// A tight halo locked to the calling agent's own window instead of the
-    /// whole screen. Resolved by `WindowLocator`; when no ancestor window can be
-    /// found the actuator quietly falls back to `.cursor`.
-    case window
-
-    /// Lenient parser for CLI / config values.
-    public static func resolve(_ raw: String) -> DisplayTarget? {
-        DisplayTarget(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
-    }
-
-    /// Pure index selection over display frames (AppKit screen order preserved).
-    public static func selectIndices(
-        frames: [CGRect],
-        target: DisplayTarget,
-        mouseLocation: CGPoint?,
-        mainIndex: Int?
-    ) -> [Int] {
-        switch target {
-        case .all:
-            return Array(frames.indices)
-        case .cursor, .window:
-            // `.window` only reaches the screen selector after `WindowLocator`
-            // failed; painting on the display under the pointer is the calmest
-            // possible fallback.
-            if let mouseLocation, let hit = frames.firstIndex(where: { $0.contains(mouseLocation) }) {
-                return [hit]
-            }
-            return primaryIndex(frames: frames, mainIndex: mainIndex)
-        case .main:
-            return primaryIndex(frames: frames, mainIndex: mainIndex)
-        }
-    }
-
-    /// The screen the user is looking at, or index 0 when nothing else is known.
-    private static func primaryIndex(frames: [CGRect], mainIndex: Int?) -> [Int] {
-        if let mainIndex, frames.indices.contains(mainIndex) { return [mainIndex] }
-        return frames.isEmpty ? [] : [0]
-    }
-
-    /// AppKit-backed convenience built directly on `selectIndices`.
-    public static func selectScreens(
-        from screens: [NSScreen],
-        target: DisplayTarget,
-        mouseLocation: CGPoint = NSEvent.mouseLocation,
-        mainScreen: NSScreen? = NSScreen.main
-    ) -> [NSScreen] {
-        let frames = screens.map { $0.frame }
-        let mainIndex = mainScreen.flatMap { main in screens.firstIndex { $0 === main } }
-        return selectIndices(
-            frames: frames,
-            target: target,
-            mouseLocation: mouseLocation,
-            mainIndex: mainIndex
-        ).compactMap { screens.indices.contains($0) ? screens[$0] : nil }
-    }
-}
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
 
 // MARK: - Presence
 

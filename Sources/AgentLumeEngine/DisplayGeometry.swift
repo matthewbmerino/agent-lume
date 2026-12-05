@@ -3,6 +3,70 @@ import AppKit
 import CoreGraphics
 import simd
 
+// MARK: - Display targeting
+
+/// Which display(s) an aura paints on.
+public enum DisplayTarget: String, Codable, Equatable, CaseIterable {
+    case all
+    case cursor
+    case main
+    /// A tight halo locked to the calling agent's own window instead of the
+    /// whole screen. Resolved by `WindowLocator`; when no ancestor window can be
+    /// found the actuator quietly falls back to `.cursor`.
+    case window
+
+    /// Lenient parser for CLI / config values.
+    public static func resolve(_ raw: String) -> DisplayTarget? {
+        DisplayTarget(rawValue: raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased())
+    }
+
+    /// Pure index selection over display frames (AppKit screen order preserved).
+    public static func selectIndices(
+        frames: [CGRect],
+        target: DisplayTarget,
+        mouseLocation: CGPoint?,
+        mainIndex: Int?
+    ) -> [Int] {
+        switch target {
+        case .all:
+            return Array(frames.indices)
+        case .cursor, .window:
+            // `.window` only reaches the screen selector after `WindowLocator`
+            // failed; painting on the display under the pointer is the calmest
+            // possible fallback.
+            if let mouseLocation, let hit = frames.firstIndex(where: { $0.contains(mouseLocation) }) {
+                return [hit]
+            }
+            return primaryIndex(frames: frames, mainIndex: mainIndex)
+        case .main:
+            return primaryIndex(frames: frames, mainIndex: mainIndex)
+        }
+    }
+
+    /// The screen the user is looking at, or index 0 when nothing else is known.
+    private static func primaryIndex(frames: [CGRect], mainIndex: Int?) -> [Int] {
+        if let mainIndex, frames.indices.contains(mainIndex) { return [mainIndex] }
+        return frames.isEmpty ? [] : [0]
+    }
+
+    /// AppKit-backed convenience built directly on `selectIndices`.
+    public static func selectScreens(
+        from screens: [NSScreen],
+        target: DisplayTarget,
+        mouseLocation: CGPoint = NSEvent.mouseLocation,
+        mainScreen: NSScreen? = NSScreen.main
+    ) -> [NSScreen] {
+        let frames = screens.map { $0.frame }
+        let mainIndex = mainScreen.flatMap { main in screens.firstIndex { $0 === main } }
+        return selectIndices(
+            frames: frames,
+            target: target,
+            mouseLocation: mouseLocation,
+            mainIndex: mainIndex
+        ).compactMap { screens.indices.contains($0) ? screens[$0] : nil }
+    }
+}
+
 // MARK: - Motion choreography
 
 /// How the bezel light moves for a given cue. The raw values are the exact
@@ -59,6 +123,109 @@ public enum AuraShape: String, Codable, Equatable, CaseIterable {
         case "pointer", "pool": return .pointer
         default: return nil
         }
+    }
+}
+
+// MARK: - Aura surface
+
+/// One composable optical surface a single aura can paint on. A cue may ask for
+/// several at once (`[.notch, .pointer]`), which the Metal path composes into one
+/// overlay set so the whole signal still reads as a single calm gesture.
+///
+/// `AuraShape` stays the v1.5.0 single-silhouette vocabulary; `AuraSurface` adds
+/// the window-locked halo so configs and hosts can speak in one language.
+public enum AuraSurface: String, Codable, Equatable, Hashable, CaseIterable {
+    /// Full-perimeter screen-edge wash (the default).
+    case bezel
+    /// Tight camera-cutout halo on a notched built-in display.
+    case notch
+    /// Minimalist pointer halo: a compact pool of light on the cursor.
+    case pointer
+    /// Tight halo locked to the host app's own window.
+    case window
+
+    /// Lenient parser for CLI / config values, mirroring `AuraShape.resolve`.
+    /// `"cursor"` is accepted here because a surface list has no `--display
+    /// cursor` flag to collide with.
+    public static func resolve(_ raw: String) -> AuraSurface? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "bezel", "frame", "screen", "full", "edge": return .bezel
+        case "notch", "camera": return .notch
+        case "pointer", "pool", "cursor": return .pointer
+        case "window", "app", "task": return .window
+        default: return nil
+        }
+    }
+
+    /// Parses a comma-separated surface list (`"bezel, pointer"`), de-duplicated
+    /// with first-seen order preserved. Nil when empty or when any token is
+    /// unknown, so one typo never silently paints a different aura.
+    public static func parseList(_ csv: String) -> [AuraSurface]? {
+        let tokens = csv
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !tokens.isEmpty else { return nil }
+        var parsed: [AuraSurface] = []
+        for token in tokens {
+            guard let surface = resolve(token) else { return nil }
+            parsed.append(surface)
+        }
+        return deduped(parsed)
+    }
+
+    /// Stable, duplicate-free copy of `surfaces` (first occurrence wins).
+    public static func deduped(_ surfaces: [AuraSurface]) -> [AuraSurface] {
+        var seen: Set<AuraSurface> = []
+        return surfaces.filter { seen.insert($0).inserted }
+    }
+
+    /// The v1.5.0 shape this surface paints with. Every `AuraShape` has an exact
+    /// surface; `window` is only reachable through a surface list or a
+    /// `.window` display target.
+    public init(shape: AuraShape) {
+        switch shape {
+        case .bezel: self = .bezel
+        case .notch: self = .notch
+        case .pointer: self = .pointer
+        }
+    }
+
+    /// The surface set for one cue.
+    ///
+    /// An explicit, non-empty list wins (deduplicated, order preserved).
+    /// Otherwise the v1.5.0 `display`/`shape` pair resolves to exactly the one
+    /// silhouette it always painted: `.window` paints the window halo, every
+    /// other display paints `shape`.
+    public static func resolved(
+        _ surfaces: [AuraSurface]?,
+        display: DisplayTarget,
+        shape: AuraShape
+    ) -> [AuraSurface] {
+        if let surfaces, !surfaces.isEmpty { return deduped(surfaces) }
+        if display == .window { return [.window] }
+        return [AuraSurface(shape: shape)]
+    }
+
+    /// What a set can actually paint on a screen with or without a camera
+    /// housing: `.notch` degrades to `.bezel` where there is no housing, but
+    /// only when `.bezel` is not already in the set. Two bezels on one screen
+    /// would double every specular and blow the perimeter out.
+    public static func planned(_ requested: [AuraSurface], hasNotch: Bool) -> [AuraSurface] {
+        var plan: [AuraSurface] = []
+        var paintsBezel = false
+        for surface in deduped(requested) {
+            // `.bezel` and a housing-free `.notch` both want the one perimeter
+            // wash, so whichever arrives first claims it and the other is dropped.
+            if surface == .bezel || (surface == .notch && !hasNotch) {
+                guard !paintsBezel else { continue }
+                plan.append(.bezel)
+                paintsBezel = true
+                continue
+            }
+            plan.append(surface)
+        }
+        return plan
     }
 }
 
@@ -286,6 +453,27 @@ public struct DisplayProfile: Equatable {
             forceSDR: forceSDR,
             lowPowerMode: OverlayEtiquette.liveLowPowerMode(environment: environment)
         )
+    }
+
+    // MARK: - Schematic helpers
+
+    /// True when any attached display has a camera housing. Lets a host draw the
+    /// notch on its own schematic instead of assuming a MacBook silhouette.
+    /// Reads `NSScreen`, so call it on the main thread.
+    public static var hasNotchedDisplay: Bool {
+        NSScreen.screens.contains { DisplayProfile.from(screen: $0).notch.isPresent }
+    }
+
+    /// Width-over-height of the primary display (the menu-bar screen): ~1.54 on a
+    /// 14-inch MacBook Pro, 1.78 on a 16:9 external. Falls back to the classic
+    /// 16:10 MacBook ratio when no display can be read.
+    /// Reads `NSScreen`, so call it on the main thread.
+    public static var primaryDisplayAspectRatio: CGFloat {
+        let primary = NSScreen.screens.first ?? NSScreen.main
+        guard let primary, primary.frame.width > 1, primary.frame.height > 1 else {
+            return 16.0 / 10.0
+        }
+        return primary.frame.width / primary.frame.height
     }
 
     // MARK: - Optics
@@ -541,6 +729,483 @@ public struct PointerSurfaceLayout: Equatable {
     /// it had left the display — which would rebuild the hold surface every frame.
     public static func screenContains(_ point: CGPoint, screenFrame: CGRect) -> Bool {
         screenFrame.insetBy(dx: -0.5, dy: -0.5).contains(point)
+    }
+}
+
+// MARK: - Pointer kinematics
+
+/// Pure, frame-rate-independent cursor physics for the v2 fluid-silk ribbon.
+///
+/// Retained for backward compatibility (its wake/heading/curvature contract is
+/// still exercised by the regression suite and by the CoreAnimation fallback
+/// geometry); the live Metal pointer trail is now driven by the real-path
+/// `PointerPathHistory` below.
+///
+/// - `trailPoint`  fluid momentum tail: an exponential spring that follows the
+///                 live cursor with an 82 ms silk-wake time constant, clamped
+///                 to 110 pt so a monitor-to-monitor teleport never flings the
+///                 ribbon.
+/// - `velocityDir` smoothed unit heading. It is deliberately *held* while the
+///                 cursor slows or rests, so stopping never snaps the ribbon's
+///                 direction.
+/// - `turnWhip`    signed wrist-turn curvature in `-1…1`, computed from the 2D
+///                 cross product of consecutive movement directions and
+///                 decaying over 140 ms whenever the path straightens or rests.
+///
+/// No AppKit, no clocks, no globals: deterministic and hermetically tested.
+public struct PointerKinematics: Equatable {
+    /// Silk-wake time constant: how long the tail takes to catch the cursor.
+    public static let wakeTimeConstant: Double = 0.082
+    /// Curvature decay time constant when the path straightens or rests.
+    public static let whipTimeConstant: Double = 0.14
+    /// Heading responsiveness: 35 ms keeps a flick crisp without trembling.
+    public static let headingTimeConstant: Double = 0.035
+    /// Hard cap on the wake, so a 3000 pt teleport stays graceful.
+    public static let maxWakePt: CGFloat = 110.0
+    /// Movement below this (points per frame) is hand tremor, not a heading.
+    public static let minMovePt: CGFloat = 0.25
+
+    public private(set) var livePoint: CGPoint
+    public private(set) var trailPoint: CGPoint
+    /// Unit heading of the most recent movement, held through pauses.
+    public private(set) var velocityDir: CGVector
+    /// Signed turning curvature in `-1…1`. Positive is counter-clockwise in
+    /// AppKit's Y-up space (a left turn); negative is a right turn.
+    public private(set) var turnWhip: Float
+
+    /// Heading in radians, kept continuous across the ±π wrap.
+    private var headingAngle: Double
+    /// Direction of the previous movement segment, for the cross product.
+    private var lastMoveDir: CGVector
+    private var hasMoved: Bool
+
+    public init(point: CGPoint = .zero) {
+        let safe = (point.x.isFinite && point.y.isFinite) ? point : .zero
+        self.livePoint = safe
+        self.trailPoint = safe
+        self.velocityDir = CGVector(dx: 1, dy: 0)
+        self.turnWhip = 0
+        self.headingAngle = 0
+        self.lastMoveDir = CGVector(dx: 1, dy: 0)
+        self.hasMoved = false
+    }
+
+    /// Advances the model to `target` after `dt` seconds. Non-finite samples are
+    /// ignored, and `dt` is clamped so a stalled run loop cannot over-integrate.
+    public mutating func advance(to target: CGPoint, dt: Double) {
+        guard target.x.isFinite, target.y.isFinite else { return }
+        let step = max(0.0, min(dt.isFinite ? dt : 0.0, 0.1))
+
+        // 1. Silk wake: exponential spring toward the live cursor, then clamp.
+        if trailPoint.x.isFinite, trailPoint.y.isFinite {
+            let factor = CGFloat(1.0 - exp(-step / Self.wakeTimeConstant))
+            trailPoint.x += (target.x - trailPoint.x) * factor
+            trailPoint.y += (target.y - trailPoint.y) * factor
+        } else {
+            trailPoint = target
+        }
+        trailPoint = Self.clampWake(trailPoint, toward: target)
+
+        // 2. Heading and curvature from this frame's real movement.
+        let dx = target.x - livePoint.x
+        let dy = target.y - livePoint.y
+        let distance = hypot(dx, dy)
+        if step > 0, distance >= Self.minMovePt {
+            let direction = CGVector(dx: dx / distance, dy: dy / distance)
+            rotateHeading(toward: atan2(direction.dy, direction.dx), direction: direction, dt: step)
+            updateWhip(previous: lastMoveDir, current: direction, distance: distance, dt: step)
+            lastMoveDir = direction
+            hasMoved = true
+        } else {
+            decayWhip(dt: step)
+        }
+        livePoint = target
+    }
+
+    /// Parks the model on `point` with zero wake and zero curvature. Used while
+    /// Reduce Motion is on, where the ribbon must sit perfectly still.
+    public mutating func reset(to point: CGPoint) {
+        guard point.x.isFinite, point.y.isFinite else { return }
+        livePoint = point
+        trailPoint = point
+        turnWhip = 0
+        lastMoveDir = velocityDir
+        hasMoved = false
+    }
+
+    // MARK: Private integration
+
+    private static func clampWake(_ trail: CGPoint, toward target: CGPoint) -> CGPoint {
+        let dx = trail.x - target.x
+        let dy = trail.y - target.y
+        let distance = hypot(dx, dy)
+        guard distance > maxWakePt, distance > 0.001 else { return trail }
+        let scale = maxWakePt / distance
+        return CGPoint(x: target.x + dx * scale, y: target.y + dy * scale)
+    }
+
+    /// Rotates the heading along the shortest arc, so a 180° reversal swings
+    /// smoothly through the turn instead of collapsing the unit vector to NaN.
+    /// Snapping to `direction` keeps an exactly-straight heading exact.
+    private mutating func rotateHeading(toward angle: Double, direction: CGVector, dt: Double) {
+        var delta = angle - headingAngle
+        delta = atan2(sin(delta), cos(delta))
+        if abs(delta) < 1e-4 {
+            headingAngle = angle
+            velocityDir = direction
+            return
+        }
+        headingAngle += delta * (1.0 - exp(-dt / Self.headingTimeConstant))
+        headingAngle = atan2(sin(headingAngle), cos(headingAngle))
+        velocityDir = CGVector(dx: cos(headingAngle), dy: sin(headingAngle))
+    }
+
+    private mutating func updateWhip(previous: CGVector, current: CGVector, distance: CGFloat, dt: Double) {
+        guard hasMoved else {
+            turnWhip = 0
+            return
+        }
+        // cross = sin(turn angle); dividing by dt reads it as angular velocity.
+        // The distance weight fuses sub-pixel hand tremor out of the signal.
+        let cross = Double(previous.dx * current.dy - previous.dy * current.dx)
+        let weight = Self.smoothstep(0.25, 2.5, Double(distance))
+        let raw = cross / dt * Self.whipTimeConstant * weight
+        let target = Float(max(-1.0, min(1.0, raw)))
+        let factor = Float(1.0 - exp(-dt / Self.whipTimeConstant))
+        turnWhip += (target - turnWhip) * factor
+        if abs(turnWhip) < 1e-4 { turnWhip = 0 }
+    }
+
+    private mutating func decayWhip(dt: Double) {
+        let factor = Float(1.0 - exp(-dt / Self.whipTimeConstant))
+        turnWhip -= turnWhip * factor
+        if abs(turnWhip) < 1e-4 { turnWhip = 0 }
+    }
+
+    /// Hermite ramp with ordered edges, mirroring the shader's `smoothstep`.
+    private static func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        guard edge0 < edge1 else { return x < edge1 ? 0.0 : 1.0 }
+        let t = max(0.0, min((x - edge0) / (edge1 - edge0), 1.0))
+        return t * t * (3.0 - 2.0 * t)
+    }
+}
+
+// MARK: - Pointer path history
+
+/// One recorded position on the real cursor path.
+///
+/// Global AppKit points (Y-up, the same space `NSEvent.mouseLocation` uses), so
+/// a node means the same thing on every display until `buildBuffer` converts it.
+public struct PointerPathNode: Equatable {
+    /// Recorded cursor position in global AppKit points (Y-up).
+    public var point: CGPoint
+    /// Seconds since this position was the live cursor tip. Node 0 is always 0.
+    public var age: Double
+    /// Local speed intensity `0…1` when the node was recorded. Carried to the
+    /// GPU as the point's `widthScale`, so a fast sweep thins into a filament.
+    public var speed: Float
+
+    public init(point: CGPoint, age: Double = 0, speed: Float = 0) {
+        self.point = (point.x.isFinite && point.y.isFinite) ? point : .zero
+        self.age = age.isFinite ? max(0, age) : 0
+        self.speed = speed.isFinite ? max(0, min(1, speed)) : 0
+    }
+}
+
+/// Procreate-grade recorder for the real-path liquid-silk trail.
+///
+/// The struct keeps a fixed-capacity ring of the last 24 REAL cursor positions
+/// (index 0 is always the smoothed live tip at `age = 0`) plus the two smoothed
+/// scalars the shader needs: `restAmount` and `speedNorm`. Nothing here is
+/// window-server dependent, so every rule is hermetically unit tested:
+///
+/// - **De-jitter:** the incoming cursor is filtered with a `tau = 0.008 s`
+///   exponential, so trackpad micro-noise disappears while a fast 120 Hz sweep
+///   stays within one frame of the physical cursor.
+/// - **Pinned head:** node 0 *is* the smoothed cursor, so the ribbon head can
+///   never jump ahead of, or sideways off, the pointer.
+/// - **Real sampling:** a new node is recorded behind the head once the head has
+///   travelled `minSampleSpacingPt`, and a huge flick is subdivided into evenly
+///   spaced intermediate samples so fast sweeps stay facet-free.
+/// - **Silk relaxation:** interior nodes are pulled gently toward their
+///   neighbours' midpoint (`alpha = min(dt * 4.5, 0.12)`), which melts
+///   single-pixel hand tremor without straightening real S-curves.
+/// - **Age & prune:** every node past the head ages by `dt` and is dropped past
+///   `maxAge`, keeping at least node 0.
+/// - **Calm rest:** `restAmount` is exponentially damped (`tau = 0.14 s`) so
+///   stopping and starting are butter-smooth with zero twitch.
+///
+/// Storage is allocated once in `init` and never resized: a frame is pure
+/// arithmetic plus fixed-index writes, i.e. zero heap traffic.
+public struct PointerPathHistory: Equatable {
+    /// Hard capacity of the GPU trail (node 0 is the live tip).
+    public static let maxPoints: Int = 24
+    /// Trail lifetime. Matches the shader's `maxAge` and the buffer payload.
+    public static let maxAge: Double = 0.44
+    /// Minimum distance between two recorded nodes.
+    public static let minSampleSpacingPt: CGFloat = 4.0
+    /// A single-frame jump past this (scaled by the frame time) is a teleport,
+    /// not a gesture: the path restarts cleanly at the new point.
+    public static let maxSegmentJumpPt: CGFloat = 48.0
+    /// De-jitter time constant for the incoming live cursor.
+    public static let headTimeConstant: Double = 0.008
+    /// `restAmount` damping time constant.
+    public static let restTimeConstant: Double = 0.14
+    /// `speedNorm` damping time constant.
+    public static let speedTimeConstant: Double = 0.09
+    /// Speed that reads as "full intensity" for `speedNorm`.
+    public static let referenceSpeedPt: CGFloat = 1400.0
+    /// Below this the hand counts as still, so the pearl takes over.
+    public static let stillSpeedPt: CGFloat = 26.0
+    /// Laplacian relaxation rate (per second) and its per-frame ceiling.
+    public static let relaxationRate: Double = 4.5
+    public static let relaxationCap: Double = 0.12
+    /// A per-frame flick longer than this is subdivided into even samples.
+    public static let subdivideThresholdPt: CGFloat = 24.0
+    /// Padding added to the GPU early-out AABB, in points.
+    public static let boundsPaddingPt: Float = 56.0
+
+    private var storage: [PointerPathNode]
+    /// Number of active nodes, always `>= 1`.
+    public private(set) var count: Int
+    /// The de-jittered live cursor tip (node 0).
+    public private(set) var smoothedCursor: CGPoint
+    /// `0` while moving, `1` when calmly at rest. Smoothly damped, never snapped.
+    public private(set) var restAmount: Float
+    /// Smoothed speed intensity `0…1`.
+    public private(set) var speedNorm: Float
+    /// Fast-damped physical speed (pt/s) used for `restAmount`, so discrete
+    /// 1-pixel trackpad braking ticks never bounce `targetRest` between 0 and 1.
+    private var dampedSpeedPt: CGFloat = 0
+
+    public init(point: CGPoint = .zero) {
+        let safe = (point.x.isFinite && point.y.isFinite) ? point : .zero
+        storage = Array(repeating: PointerPathNode(point: safe), count: Self.maxPoints)
+        count = 1
+        smoothedCursor = safe
+        restAmount = 1
+        speedNorm = 0
+        dampedSpeedPt = 0
+    }
+
+    // MARK: Reading
+
+    /// The live, de-jittered cursor tip.
+    public var head: CGPoint { smoothedCursor }
+
+    /// The oldest recorded node (the dissolving end of the ribbon).
+    public var tail: CGPoint { storage[max(0, count - 1)].point }
+
+    /// Active nodes, newest first.
+    public var activeNodes: [PointerPathNode] { (0..<count).map { storage[$0] } }
+
+    public func node(at index: Int) -> PointerPathNode? {
+        guard index >= 0, index < count else { return nil }
+        return storage[index]
+    }
+
+    // MARK: Advancing
+
+    /// Parks the recorder on `point` with no history. Used on the first frame
+    /// and every frame while Reduce Motion is on, where the pearl must be still.
+    public mutating func reset(to point: CGPoint) {
+        guard point.x.isFinite, point.y.isFinite else { return }
+        storage[0] = PointerPathNode(point: point)
+        count = 1
+        smoothedCursor = point
+        restAmount = 1
+        speedNorm = 0
+        dampedSpeedPt = 0
+    }
+
+    /// Records one display frame of the real cursor motion.
+    ///
+    /// Non-finite samples are ignored, `dt` is clamped so a stalled run loop
+    /// cannot over-integrate, and a single-frame teleport restarts the path.
+    public mutating func advance(to cursor: CGPoint, dt: Double) {
+        guard cursor.x.isFinite, cursor.y.isFinite else { return }
+        let step = dt.isFinite ? max(0.0, min(dt, 0.1)) : 0.0
+        let previousHead = storage[0].point
+        let rawJump = Self.distance(cursor, previousHead)
+        let jumpLimit = Self.maxSegmentJumpPt * CGFloat(max(1.0, step * 120.0))
+        guard rawJump <= jumpLimit || step <= 0 else {
+            // A monitor crossing or a synthetic warp: no 3000 pt straight ribbon.
+            reset(to: cursor)
+            return
+        }
+
+        smoothHead(toward: cursor, dt: step)
+        let moved = Self.distance(smoothedCursor, previousHead)
+        let instantSpeed = step > 0 ? moved / CGFloat(step) : 0
+        dampIntensity(instantSpeed: instantSpeed, dt: step)
+        insertSamples(head: smoothedCursor, previousHead: previousHead, moved: moved)
+        ageNodes(by: step)
+        relaxInterior(alpha: Float(min(step * Self.relaxationRate, Self.relaxationCap)))
+        prune()
+        storage[0] = PointerPathNode(point: smoothedCursor, age: 0, speed: speedNorm)
+    }
+
+    /// Converts the active path into the fixed GPU payload for one display.
+    ///
+    /// Every point becomes display-centre-relative, Y-up, in points (the shader
+    /// divides its drawable pixels by the backing scale, so points are exact).
+    /// `boundsMin`/`boundsMax` are the tight point AABB plus `boundsPaddingPt`,
+    /// which is the shader's four-comparison early-out.
+    public func buildBuffer(screenFrame: CGRect) -> PointerTrailBuffer {
+        var buffer = PointerTrailBuffer()
+        let active = max(1, min(count, PointerTrailBuffer.capacity))
+        buffer.count = Int32(active)
+        buffer.maxAge = Float(Self.maxAge)
+        buffer.restAmount = restAmount.isFinite ? max(0, min(1, restAmount)) : 0
+        buffer.speedNorm = speedNorm.isFinite ? max(0, min(1, speedNorm)) : 0
+
+        let midX = Float(screenFrame.midX)
+        let midY = Float(screenFrame.midY)
+        var minimum = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
+        var maximum = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
+        for index in 0..<active {
+            let node = storage[index]
+            let x = Float(node.point.x) - midX
+            let y = Float(node.point.y) - midY
+            let px = x.isFinite ? x : 0
+            let py = y.isFinite ? y : 0
+            let age = Float(max(0, min(node.age, Self.maxAge)))
+            let width = 1.0 + 0.30 * max(0, min(1, node.speed))
+            buffer.setPoint(index, SIMD4<Float>(px, py, age, width))
+            minimum = SIMD2<Float>(min(minimum.x, px), min(minimum.y, py))
+            maximum = SIMD2<Float>(max(maximum.x, px), max(maximum.y, py))
+        }
+        let pad = SIMD2<Float>(repeating: Self.boundsPaddingPt)
+        buffer.boundsMin = minimum - pad
+        buffer.boundsMax = maximum + pad
+        return buffer
+    }
+
+    // MARK: Private integration
+
+    private static func distance(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+        hypot(a.x - b.x, a.y - b.y)
+    }
+
+    /// Ultra-tight exponential de-jitter. A 120 Hz frame keeps 65% of the new
+    /// sample, which lands a 1000 pt/s sweep ~8 pt (one frame) behind the hand.
+    private mutating func smoothHead(toward cursor: CGPoint, dt: Double) {
+        let factor = dt > 0 ? CGFloat(1.0 - exp(-dt / Self.headTimeConstant)) : 0
+        smoothedCursor = CGPoint(
+            x: smoothedCursor.x + (cursor.x - smoothedCursor.x) * factor,
+            y: smoothedCursor.y + (cursor.y - smoothedCursor.y) * factor
+        )
+        if !smoothedCursor.x.isFinite || !smoothedCursor.y.isFinite {
+            smoothedCursor = cursor
+        }
+    }
+
+    /// Damps `restAmount` and `speedNorm` with their own time constants.
+    ///
+    /// `targetRest` is driven by a continuous ramp on a fast-damped speed
+    /// (`tau = 32 ms`) rather than a hard binary cliff on raw `instantSpeed`, so
+    /// discrete 1-pixel trackpad ticks while decelerating never cause `restAmount`
+    /// to stutter back and forth.
+    private mutating func dampIntensity(instantSpeed: CGFloat, dt: Double) {
+        let speedFactor = Float(dt > 0 ? 1.0 - exp(-dt / Self.speedTimeConstant) : 0)
+        let targetSpeed = Float(max(0, min(1, instantSpeed / Self.referenceSpeedPt)))
+        speedNorm += (targetSpeed - speedNorm) * speedFactor
+
+        // Asymmetric speed filter: drops quickly when the hand brakes so rest
+        // begins promptly, rises slightly slower so a stray 1-pixel trackpad
+        // micro-tick while parked never bounces `restAmount` downward.
+        let speedTau = instantSpeed < dampedSpeedPt ? 0.018 : 0.045
+        let fastAlpha = dt > 0 ? CGFloat(1.0 - exp(-dt / speedTau)) : 0
+        dampedSpeedPt += (instantSpeed - dampedSpeedPt) * fastAlpha
+        if !dampedSpeedPt.isFinite { dampedSpeedPt = instantSpeed }
+
+        let low = Self.stillSpeedPt * 0.65   // ~17 pt/s -> fully resting
+        let high = Self.stillSpeedPt * 3.0   // ~78 pt/s -> fully moving
+        let t = max(0, min(1, (dampedSpeedPt - low) / max(high - low, 1)))
+        let smoothT = t * t * (3 - 2 * t)
+        let targetRest = Float(1.0 - smoothT)
+
+        let restFactor = Float(dt > 0 ? 1.0 - exp(-dt / Self.restTimeConstant) : 0)
+        restAmount += (targetRest - restAmount) * restFactor
+        if !speedNorm.isFinite { speedNorm = targetSpeed }
+        if !restAmount.isFinite { restAmount = targetRest }
+    }
+
+    /// Records the previous head behind the current one once the head has
+    /// travelled `minSampleSpacingPt` from the newest sample, subdividing a
+    /// large per-frame flick into evenly spaced intermediate samples.
+    private mutating func insertSamples(head: CGPoint, previousHead: CGPoint, moved: CGFloat) {
+        guard moved > 0.01 else { return }
+        let isSpaced = count < 2 || Self.distance(head, storage[1].point) >= Self.minSampleSpacingPt
+        guard isSpaced else { return }
+
+        let segments = Self.subdivisionCount(for: moved)
+        shiftRight(by: segments)
+        let dx = head.x - previousHead.x
+        let dy = head.y - previousHead.y
+        for index in 1...segments {
+            let fraction = CGFloat(index) / CGFloat(segments)
+            storage[index] = PointerPathNode(
+                point: CGPoint(x: head.x - dx * fraction, y: head.y - dy * fraction),
+                age: 0,
+                speed: speedNorm
+            )
+        }
+    }
+
+    /// 1 sample for a normal frame, 2…4 for a flick longer than 24 pt.
+    private static func subdivisionCount(for moved: CGFloat) -> Int {
+        guard moved > subdivideThresholdPt else { return 1 }
+        let needed = Int((moved / subdivideThresholdPt).rounded(.up))
+        return max(2, min(4, needed))
+    }
+
+    /// Drops the oldest nodes to make room, keeping index 0 (the live head).
+    private mutating func shiftRight(by slots: Int) {
+        guard slots > 0 else { return }
+        let newCount = min(count + slots, Self.maxPoints)
+        var index = newCount - 1
+        while index >= slots {
+            storage[index] = storage[index - slots]
+            index -= 1
+        }
+        count = newCount
+    }
+
+    private mutating func ageNodes(by step: Double) {
+        var index = 1
+        while index < count {
+            storage[index].age += step
+            index += 1
+        }
+        if !storage[0].age.isFinite { storage[0].age = 0 }
+    }
+
+    /// Gentle Laplacian silk relaxation over the interior nodes.
+    private mutating func relaxInterior(alpha: Float) {
+        guard count > 2, alpha > 0 else { return }
+        let amount = CGFloat(alpha)
+        var index = 1
+        while index < count - 1 {
+            let before = storage[index - 1].point
+            let after = storage[index + 1].point
+            let target = CGPoint(x: (before.x + after.x) * 0.5, y: (before.y + after.y) * 0.5)
+            let point = storage[index].point
+            storage[index].point = CGPoint(
+                x: point.x + (target.x - point.x) * amount,
+                y: point.y + (target.y - point.y) * amount
+            )
+            index += 1
+        }
+    }
+
+    /// Drops every node past `maxAge`, always keeping node 0.
+    private mutating func prune() {
+        var kept = count
+        while kept > 1, storage[kept - 1].age > Self.maxAge {
+            kept -= 1
+        }
+        count = kept
     }
 }
 

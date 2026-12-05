@@ -53,6 +53,39 @@ struct Uniforms {
     var c7: SIMD4<Float>
 }
 
+// Matches PointerTrailBuffer in MetalAura.swift: 416 bytes, 16-byte aligned
+// (32-byte prologue + 24 float4 points). Bound at [[buffer(1)]] beside Uniforms.
+struct PointerTrail {
+    var count: Int32
+    var maxAge: Float
+    var restAmount: Float
+    var speedNorm: Float
+    var boundsMin: SIMD2<Float>
+    var boundsMax: SIMD2<Float>
+    var points: (
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>,
+        SIMD4<Float>, SIMD4<Float>, SIMD4<Float>, SIMD4<Float>
+    )
+
+    init() {
+        count = 0
+        maxAge = 0.44
+        restAmount = 0
+        speedNorm = 0
+        boundsMin = .zero
+        boundsMax = .zero
+        points = (
+            .zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero,
+            .zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero,
+            .zero, .zero, .zero, .zero, .zero, .zero, .zero, .zero
+        )
+    }
+}
+
 func defaultMotionStyle(for slug: String) -> Int32 {
     switch slug {
     case "approval", "greenlight": return 1
@@ -97,6 +130,43 @@ func demoPointerOffsetPx(time: Double, duration: Double) -> SIMD2<Float> {
     let x = Float(-220.0 + 440.0 * p)
     let y = Float(sin(p * Double.pi * 2.0) * 80.0)
     return SIMD2<Float>(x, y)
+}
+
+/// Samples the same graceful glide 24 times, 18 ms apart, so the offscreen
+/// renderer drives the shipped real-path silk trail exactly like a live pointer
+/// would: node 0 is the live tip at age 0, node 23 is 414 ms behind.
+/// Points are converted from demo pixels to shader points (px / backing scale).
+func demoPointerTrail(time: Double, duration: Double, scale: Float) -> PointerTrail {
+    let count = 24
+    let step = 0.018
+    let safeScale = max(scale, 1)
+    var samples = [SIMD4<Float>](repeating: .zero, count: count)
+    var minimum = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
+    var maximum = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
+    for index in 0..<count {
+        let sampleTime = max(0, time - Double(index) * step)
+        let px = demoPointerOffsetPx(time: sampleTime, duration: duration) / safeScale
+        minimum = SIMD2<Float>(min(minimum.x, px.x), min(minimum.y, px.y))
+        maximum = SIMD2<Float>(max(maximum.x, px.x), max(maximum.y, px.y))
+        samples[index] = SIMD4<Float>(px.x, px.y, Float(Double(index) * step), 1)
+    }
+
+    var trail = PointerTrail()
+    trail.count = Int32(count)
+    trail.maxAge = 0.44
+    trail.restAmount = 0
+    trail.speedNorm = 0.45
+    let pad = SIMD2<Float>(repeating: 56)
+    trail.boundsMin = minimum - pad
+    trail.boundsMax = maximum + pad
+    withUnsafeMutablePointer(to: &trail.points) { raw in
+        raw.withMemoryRebound(to: SIMD4<Float>.self, capacity: count) { destination in
+            for index in 0..<count {
+                destination[index] = samples[index]
+            }
+        }
+    }
+    return trail
 }
 
 // MARK: - Arguments
@@ -150,7 +220,7 @@ do {
     fail("cannot read presets: \(error)")
 }
 
-let metalPath = repoPath + "/Sources/AgentLumeCore/MetalAura.swift"
+let metalPath = repoPath + "/Sources/AgentLumeEngine/MetalAura.swift"
 guard let metalSource = try? String(contentsOfFile: metalPath, encoding: .utf8) else {
     fail("cannot read \(metalPath)")
 }
@@ -222,8 +292,10 @@ func writePNG(_ image: CGImage, to url: URL) {
 
 // MARK: - Render
 
-print("demo-frames: default \(width)x\(height) @ \(fps)fps, uniform stride \(MemoryLayout<Uniforms>.stride)")
+print("demo-frames: default \(width)x\(height) @ \(fps)fps, uniform stride \(MemoryLayout<Uniforms>.stride), trail stride \(MemoryLayout<PointerTrail>.stride)")
 if MemoryLayout<Uniforms>.stride != 192 { fail("uniform layout drift") }
+if MemoryLayout<PointerTrail>.stride != 416 { fail("pointer trail layout drift") }
+if MemoryLayout<PointerTrail>.offset(of: \PointerTrail.points) != 32 { fail("pointer trail points offset drift") }
 
 let approvedPadded = approvedHexes.map(parseHex)
 let fileManager = FileManager.default
@@ -267,6 +339,7 @@ for preset in presets {
         var greenTime: Float = -1.0
         var colors = basePadded
         var shaderDuration = Float(preset.duration)
+        var pointerTrail = PointerTrail()
 
         if shape == "notch" {
             notchScaleVal = preset.scale ?? 1.5
@@ -280,9 +353,14 @@ for preset in presets {
             let ptrScale = preset.scale ?? 1.85
             notchScaleVal = -ptrScale
             let live = demoPointerOffsetPx(time: timeDouble, duration: preset.duration)
-            let trail = demoPointerOffsetPx(time: max(0.0, timeDouble - 0.085), duration: preset.duration)
-            notchVec = SIMD4<Float>(live.x, live.y, trail.x, trail.y)
+            let tail = demoPointerOffsetPx(time: max(0.0, timeDouble - 0.085), duration: preset.duration)
+            notchVec = SIMD4<Float>(live.x, live.y, tail.x, tail.y)
             cRadius = 0
+            pointerTrail = demoPointerTrail(
+                time: timeDouble,
+                duration: preset.duration,
+                scale: ptrScale
+            )
         }
 
         if isGreenlight {
@@ -328,6 +406,7 @@ for preset in presets {
 
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&uniforms, length: MemoryLayout<Uniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&pointerTrail, length: MemoryLayout<PointerTrail>.stride, index: 1)
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         commandBuffer.commit()

@@ -22,12 +22,15 @@ BIN="$DIST/agent-lume"
 MODULE_DIR="$WORK"
 
 # Discovery, never a hardcoded list: a new source file (or a new subdirectory
-# such as Sources/AgentLumeCore/Setup/) is picked up with no script edit.
+# such as Sources/AgentLumeEngine/ or Sources/AgentLumeCore/Setup/) is picked up
+# with no script edit. The engine sources are compiled into the same module here
+# — the swiftc fallback is a single-module build — which is exactly what the
+# `#if canImport(AgentLumeEngine)` guard in AgentLumeCore/Exports.swift expects.
 # `while read` + `find | sort` is Bash 3.2 safe — macOS ships /bin/bash 3.2,
 # which has no mapfile/readarray.
 CORE_SOURCES=()
 while IFS= read -r file; do CORE_SOURCES+=("$file"); done \
-  < <(find "$ROOT/Sources/AgentLumeCore" -name '*.swift' -type f | LC_ALL=C sort)
+  < <(find "$ROOT/Sources/AgentLumeEngine" "$ROOT/Sources/AgentLumeCore" -name '*.swift' -type f | LC_ALL=C sort)
 
 APP_SOURCES=()
 while IFS= read -r file; do APP_SOURCES+=("$file"); done \

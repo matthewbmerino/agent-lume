@@ -22,8 +22,8 @@ Just as the lume of a dive watch lets a diver track time and air in the dark wit
 
 - Build (0 warnings): `./scripts/build.sh --clean`
 - Test (hermetic): `./scripts/test.sh`
-- macOS 13 parity: `swiftc -target arm64-apple-macosx13.0 -swift-version 5 -typecheck Sources/AgentLumeCore/*.swift Sources/AgentLumeCore/Setup/*.swift`
-- Offscreen renderer parity: `swiftc -typecheck Tools/DemoFrames/main.swift Sources/AgentLumeCore/*.swift Sources/AgentLumeCore/Setup/*.swift`
+- macOS 13 parity: `swiftc -target arm64-apple-macosx13.0 -swift-version 5 -typecheck Sources/AgentLumeEngine/*.swift Sources/AgentLumeCore/*.swift Sources/AgentLumeCore/Setup/*.swift`
+- Offscreen renderer parity: `swiftc -typecheck Tools/DemoFrames/main.swift Sources/AgentLumeEngine/*.swift Sources/AgentLumeCore/*.swift Sources/AgentLumeCore/Setup/*.swift`
 - Smoke check: `./dist/agent-lume notify --agent claude --dry-run`
 
 ## Engineering Rules
@@ -31,5 +31,5 @@ Just as the lume of a dive watch lets a diver track time and air in the dark wit
 - Public Apple frameworks only. No third-party packages, no private frameworks, no network, no `CGEventTap` / global input monitors.
 - Overlays stay click-through (`ignoresMouseEvents = true`), invisible in screen shares (`sharingType = .none`), and never take focus.
 - Keep functions small and readable (`< 90` lines), with zero compiler warnings and no `fatalError`, `try!`, or `as!`.
-- Keep `CausticUniforms` (192 bytes) in lockstep across `MetalAura.swift` (Swift + MSL) and `Tools/DemoFrames/main.swift`.
+- Keep `CausticUniforms` (192 bytes, buffer 0) and `PointerTrailBuffer` (416 bytes, buffer 1) in lockstep across `MetalAura.swift` (Swift + MSL) and `Tools/DemoFrames/main.swift`.
 - Tests must stay strictly hermetic: never draw to the screen, touch live user configs, or write outside temporary directories.

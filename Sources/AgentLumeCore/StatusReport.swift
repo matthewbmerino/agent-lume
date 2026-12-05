@@ -1,6 +1,10 @@
 import Foundation
 import CoreGraphics
 
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
+
 // MARK: - Hook health
 
 /// Doctor glyph for one agent's hook install.

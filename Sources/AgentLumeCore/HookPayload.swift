@@ -1,6 +1,10 @@
 import Foundation
 import SQLite3
 
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
+
 public enum HookKind: String, Equatable {
     case antigravityStop
     case hermesSessionEnd

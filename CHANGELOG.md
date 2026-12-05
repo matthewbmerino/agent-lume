@@ -3,6 +3,49 @@
 All notable changes to agent-lume are documented here. This project follows
 [Semantic Versioning](https://semver.org).
 
+## [Unreleased]
+
+### Added
+
+- **True real-path liquid-silk pointer trail (`PointerPathHistory`, `PointerTrailBuffer`, `MetalAura.swift`).**
+  The pointer halo now records your actual 24-point mouse path, so S-curves, arcs and sweeps
+  leave a real flowing caustic ribbon instead of a synthetic 3-point Bezier. A pure, hermetically
+  tested `PointerPathHistory` (`DisplayGeometry.swift`) de-jitters the incoming cursor with an
+  8 ms exponential (fast 120 Hz sweeps stay within one frame of the hand), pins node 0 to the
+  live tip, samples behind the head every 4 pt (subdividing >24 pt flicks into even samples),
+  melts hand tremor with a gentle Laplacian relaxation (`alpha = min(dt × 4.5, 0.12)`), ages
+  nodes out at 0.44 s and damps `restAmount` (`tau = 0.14 s`) so stopping and starting are
+  butter-smooth. The fixed 416-byte `PointerTrailBuffer` rides at `[[buffer(1)]]` beside the
+  untouched 192-byte `CausticUniforms` (zero heap allocation per frame), and `pointerFragment`
+  walks the nodes as an exactly C¹ quadratic midpoint spline — razor filament, feathered
+  chromatic halo, caustic shimmer flowing down the real arc length in points (never `k / count`),
+  four-comparison AABB early-out, zero
+  `atan2`. At rest the tail dissolves into a borderless, radially symmetric ember centred on
+  the cursor — no ring, no donut, no hard cap (zero orbit, zero jitter). The synthetic
+  `organicDrift` / `moveWeight` cross-fade — the source of the reported sideways twitch on
+  turns and stops — is gone.
+- **`AgentLumeEngine`: a sandbox-pure rendering library (`Sources/AgentLumeEngine/`).**
+  `Config`, `DisplayGeometry`, `EdgeAura`, `Haptics`, `MetalAura` and `WindowLocator` now build as their own SwiftPM product — public Apple frameworks only, no `sqlite3`, no `Process`, no `launchctl` — so the rendering engine links cleanly into a sandboxed Mac App Store SwiftUI app. `AgentLumeCore` depends on it and re-exports it from `Exports.swift`, so `import AgentLumeCore` and every existing CLI and test call site is unchanged.
+- **Composable surfaces (`AuraSurface`, `PulseConfig.surfaces` / `eventSurfaces`, `ScreenEdgeGlowActuator.Options.surfaces`).**
+  One cue can paint several surfaces at once (`["notch", "pointer"]`, `["bezel", "pointer"]`, `["window", "pointer"]`). `.notch` still degrades to the perimeter bezel on a display without a camera housing, but never stacks a second bezel on a screen that already asked for one. Configs that predate the keys decode and paint byte-for-byte as before.
+- **`LumePlaybackController` (`LumeSession.swift`).** A `@MainActor` non-blocking playback driver for SwiftUI hosts: the same Metal environment, surface set and shader, advanced by a main-run-loop `Timer`, with a smooth 140 ms dissolve when a cue is stopped or superseded. `DisplayProfile.hasNotchedDisplay` and `DisplayProfile.primaryDisplayAspectRatio` give host schematics the real panel shape.
+
+### Fixed
+
+- **Cursor-stop glitch in the silk trail (`MetalAura.swift`, `PointerKinematicsTests.swift`).**
+  Holding the pointer still no longer flickers a ring around the cursor. Three discrete
+  quantities were driving continuous light: an 11 pt `backOcclusion` donut punched a dark
+  hole in the bloom at the tip, `bestS = (k + s) / count` re-parameterised the whole ribbon
+  every time a node aged out (flashing the caustic, the palette and the tail fade together),
+  and the degenerate 1-node path rendered a full-brightness halo with `fade = 1.0`. Every
+  optical term is now a function of continuous node age and continuous arc length in points
+  accumulated from the very nodes being splined, so a pruned node — which already renders
+  0.000000 — cannot move one pixel; the ribbon is gated on the still-visible arc
+  (`silkArcFade`), and the resting ember is borderless and radially symmetric. Proven
+  offscreen on the real GPU: 65 frames of a 120 Hz sweep → dead stop, zero peak-alpha rise,
+  ≤ 9.7 % energy step across every frame, ≤ 1 LSB across 23 real prune instants, and a
+  strictly monotone radial profile at rest.
+
 ## [1.5.0]
 
 ### Added

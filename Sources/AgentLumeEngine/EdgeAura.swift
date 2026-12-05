@@ -90,6 +90,20 @@ public final class ScreenEdgeGlowActuator {
         public var hapticsEnabled: Bool
         /// Optical surface: full-perimeter bezel or tight camera notch halo.
         public var shape: AuraShape
+        /// Optional composited surfaces, e.g. `[.notch, .pointer]`. `nil` keeps
+        /// the v1.5.0 `display`/`shape` behaviour exactly; a non-empty list
+        /// paints every requested surface at once.
+        public var surfaces: [AuraSurface]? = nil
+        /// Host-pinned window identity for the `.window` surface, e.g. from
+        /// Agent Lume.app's agent URL.
+        ///
+        /// `nil` (the default) keeps the CLI's ancestor / `AGENT_LUME_WINDOW_PID`
+        /// resolution. A real `CGWindowID` locks onto exactly that window and
+        /// falls back to the frontmost qualifying window when it is gone;
+        /// `kCGNullWindowID` asks for the frontmost qualifying window directly,
+        /// which is how a host frames the user's active editor without needing
+        /// Accessibility permission.
+        public var targetWindowID: CGWindowID? = nil
 
         public init(
             colorHex: String,
@@ -101,7 +115,9 @@ public final class ScreenEdgeGlowActuator {
             agent: String = "custom",
             motionStyle: AuraMotionStyle = .completion,
             hapticsEnabled: Bool = true,
-            shape: AuraShape = AuraShape.defaultShape
+            shape: AuraShape = AuraShape.defaultShape,
+            surfaces: [AuraSurface]? = nil,
+            targetWindowID: CGWindowID? = nil
         ) {
             self.colorHex = colorHex
             self.colors = (colors?.isEmpty == false) ? colors! : [colorHex]
@@ -113,6 +129,17 @@ public final class ScreenEdgeGlowActuator {
             self.motionStyle = motionStyle
             self.hapticsEnabled = hapticsEnabled
             self.shape = shape
+            self.surfaces = surfaces
+            self.targetWindowID = targetWindowID
+        }
+
+        /// The surfaces this aura paints, deduplicated and in request order.
+        ///
+        /// No explicit list keeps the v1.5.0 mapping: `.window` paints the
+        /// window-locked halo, every other display paints `shape`. A non-empty
+        /// list wins, so `surfaces: [.notch, .pointer]` paints both.
+        public var resolvedSurfaces: [AuraSurface] {
+            AuraSurface.resolved(surfaces, display: display, shape: shape)
         }
     }
 
@@ -165,10 +192,14 @@ public final class ScreenEdgeGlowActuator {
             return false
         }
 
-        // `.window` frames the agent's own window. When there is none (headless,
-        // minimized, another Space) it degrades to the pointer's display rather
-        // than silently doing nothing.
-        let windowFrame = options.display == .window ? WindowLocator.resolveTargetWindowFrame() : nil
+        // `.window` frames the agent's own window (or the window a host pinned via
+        // `targetWindowID`). When there is none (headless, minimized, another
+        // Space) it degrades to the pointer's display rather than silently doing
+        // nothing.
+        let windowTarget = options.resolvedSurfaces.contains(.window)
+            ? ScreenEdgeGlowActuator.resolvedWindowTarget(options)
+            : nil
+        let windowFrame = windowTarget?.frameAppKit
         var effective = options
         effective.display = ScreenEdgeGlowActuator.fallbackDisplay(for: options.display, windowFrame: windowFrame)
 
@@ -192,6 +223,20 @@ public final class ScreenEdgeGlowActuator {
     /// `.window` degrades to `.cursor` when no ancestor window can be found.
     public static func fallbackDisplay(for target: DisplayTarget, windowFrame: CGRect?) -> DisplayTarget {
         (target == .window && windowFrame == nil) ? .cursor : target
+    }
+
+    /// The window a `.window` surface frames, honouring `targetWindowID`.
+    ///
+    /// `nil` keeps the CLI's ancestor / `AGENT_LUME_WINDOW_PID` resolution. A
+    /// host-pinned `CGWindowID` wins and falls back to the frontmost qualifying
+    /// window when it is gone; `kCGNullWindowID` asks for that frontmost window
+    /// directly, which is how Agent Lume.app frames the user's active editor
+    /// without Accessibility permission.
+    public static func resolvedWindowTarget(_ options: Options) -> WindowLocator.TrackedWindow? {
+        WindowLocator.resolveTargetWindow(
+            explicitWindowID: options.targetWindowID,
+            fallbackToFrontmost: options.targetWindowID != nil
+        )
     }
 
     /// Light Mode dims the CoreAnimation fallback slightly: additive ribbons can
@@ -272,36 +317,7 @@ public final class ScreenEdgeGlowActuator {
     /// window-locked halo, where it frames the window instead of the display.
     private func renderAuroraFallback(palette: [RGB], options: Options, windowFrame: CGRect?) -> Bool {
         let spec = makeAuroraSpec(palette: palette, options: options)
-
-        var windows: [NSWindow] = []
-        if options.display == .window {
-            if let windowFrame,
-               let screen = NSScreen.screens.first(where: { $0.frame.intersects(windowFrame) }) ?? NSScreen.main,
-               let window = makeAuroraWindow(
-                frame: windowFrame,
-                scale: max(1.0, screen.backingScaleFactor),
-                radius: 12,
-                spec: spec
-               ) {
-                windows.append(window)
-            }
-        } else if options.shape == .pointer {
-            if let window = makePointerFallbackWindow(options: options, spec: spec) {
-                windows.append(window)
-            }
-        } else if options.shape == .notch {
-            for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
-                if let window = makeNotchOrBezelWindow(screen: screen, spec: spec) {
-                    windows.append(window)
-                }
-            }
-        } else {
-            for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
-                if let window = makeAuroraWindow(screen: screen, spec: spec) {
-                    windows.append(window)
-                }
-            }
-        }
+        let windows = makeFallbackWindows(options: options, spec: spec, windowFrame: windowFrame)
 
         guard !windows.isEmpty else { return false }
 
@@ -316,6 +332,55 @@ public final class ScreenEdgeGlowActuator {
         fadeOut(windows, duration: ScreenEdgeGlowActuator.fadeSeconds(hold: options.hold))
         closeWindows(windows)
         return true
+    }
+
+    /// One overlay window per requested surface, so a composited set
+    /// (`[.notch, .pointer]`) paints every surface exactly like the Metal path.
+    private func makeFallbackWindows(
+        options: Options,
+        spec: AuroraSpec,
+        windowFrame: CGRect?
+    ) -> [NSWindow] {
+        var requested = options.resolvedSurfaces
+        // No ancestor window to frame: paint the perimeter bezel, matching the
+        // single-surface `.window` degradation.
+        if requested == [.window], windowFrame == nil {
+            requested = [.bezel]
+        }
+
+        var windows: [NSWindow] = []
+        // A window-locked halo is screen-agnostic and resolved once.
+        if requested.contains(.window), let windowFrame,
+           let screen = NSScreen.screens.first(where: { $0.frame.intersects(windowFrame) }) ?? NSScreen.main,
+           let window = makeAuroraWindow(
+            frame: windowFrame,
+            scale: max(1.0, screen.backingScaleFactor),
+            radius: 12,
+            spec: spec
+           ) {
+            windows.append(window)
+        }
+        if requested.contains(.pointer), let window = makePointerFallbackWindow(options: options, spec: spec) {
+            windows.append(window)
+        }
+        for screen in DisplayTarget.selectScreens(from: NSScreen.screens, target: options.display) {
+            let hasNotch = DisplayProfile.from(screen: screen).notch.isPresent
+            for surface in AuraSurface.planned(requested, hasNotch: hasNotch) {
+                switch surface {
+                case .bezel:
+                    if let window = makeAuroraWindow(screen: screen, spec: spec) {
+                        windows.append(window)
+                    }
+                case .notch:
+                    if let window = makeNotchWindow(screen: screen, spec: spec) {
+                        windows.append(window)
+                    }
+                case .pointer, .window:
+                    continue
+                }
+            }
+        }
+        return windows
     }
 
     private func makeAuroraSpec(palette: [RGB], options: Options) -> AuroraSpec {
@@ -432,14 +497,15 @@ public final class ScreenEdgeGlowActuator {
         return window
     }
 
-    /// `--shape notch`: a tight halo hugging the camera housing, or the classic
-    /// full-screen aurora on a display that has no notch (clamshell / external).
-    private func makeNotchOrBezelWindow(screen: NSScreen, spec: AuroraSpec) -> NSWindow? {
+    /// `--shape notch` on one screen: the tight halo, or nil when the display has
+    /// no camera housing. The caller decides whether the bezel stands in, so a
+    /// set that already asks for `.bezel` never stacks two of them on one screen.
+    private func makeNotchWindow(screen: NSScreen, spec: AuroraSpec) -> NSWindow? {
         let profile = DisplayProfile.from(screen: screen)
-        if let layout = NotchSurfaceLayout.resolve(screenFrame: screen.frame, profile: profile) {
-            return makeNotchWindow(layout: layout, spec: spec)
+        guard let layout = NotchSurfaceLayout.resolve(screenFrame: screen.frame, profile: profile) else {
+            return nil
         }
-        return makeAuroraWindow(screen: screen, spec: spec)
+        return makeNotchWindow(layout: layout, spec: spec)
     }
 
     /// One tight `.statusBar` window at `layout.frame`: a soft blurred ribbon plus a

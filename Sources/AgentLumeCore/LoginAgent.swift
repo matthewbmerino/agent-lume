@@ -1,6 +1,10 @@
 import Foundation
 import Darwin
 
+#if canImport(AgentLumeEngine)
+import AgentLumeEngine
+#endif
+
 // MARK: - Login LaunchAgent
 
 /// The one-shot `launchd` job that re-heals agent-lume after every GUI login.
