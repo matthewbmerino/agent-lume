@@ -5,12 +5,15 @@ Starring Antigravity (Google spectrum) and Hermes (electric blue & white) — on
 iconic example per capability, zero redundant border parades:
 
   - assets/hero.png   (single 2x2 showcase: Screen edge, Camera notch, Active window, Light Mode)
-  - assets/demo.mp4   (13.8s seamless 6-beat loop with smooth 0.35s cross-dissolves)
+  - assets/demo.mp4   (60 fps seamless 7-beat loop with smooth 0.35s cross-dissolves)
   - assets/demo.gif   (compact animated GIF for README)
   - optional --og-out (1280x640 iconic single-subject notch-crown social share card)
+  - optional --studio-window (adds Beat 7: the real 2x Retina Mac Studio window)
 
 Usage:
-    python3 Tools/make_assets.py [--binary dist/agent-lume] [--og-out path/to/og.png]
+    python3 Tools/make_assets.py [--binary dist/agent-lume] [--og-out path/to/og.png] \
+        [--studio-window ../agent-lume-pro/site/assets/studio-window.png] \
+        [--poster-out path/poster.jpg] [--still-out path/beat7.jpg]
 """
 
 from __future__ import annotations
@@ -30,8 +33,8 @@ ROOT = Path(__file__).resolve().parent.parent
 FONT_PATH = "/System/Library/Fonts/SFNS.ttf"
 MONO_PATH = "/System/Library/Fonts/SFNSMono.ttf"
 W, H = 1920, 1080
-FPS = 30
-CROSSFADE_FRAMES = 10  # ~0.33s silky cross-dissolve between every beat (and across the loop seam)
+FPS = 60
+CROSSFADE_SEC = 0.35  # silky ease-in-out cross-dissolve between every beat (and across the loop seam)
 
 # MacBook Pro camera-housing geometry at 1920x1080.
 NOTCH_W, NOTCH_H, NOTCH_R = 248, 46, 14
@@ -49,17 +52,27 @@ HERO_TILES = [
     ("light-agy", "Light Mode", "Automatic macOS Appearance", "antigravity", "bezel", True),
 ]
 
-# 6-beat seamless looping video (13.8s net after 0.33s cross-dissolves)
+# Seamless looping video (15.15s net — 17.6s gross minus 7 × 0.35s cross-dissolves at 60 fps)
 # Only ONE visual variable changes at a time for effortless flow:
-#   Antigravity bezel -> Antigravity notch -> Hermes window -> Hermes pointer -> Approval->Touch ID -> Error -> loops back!
+#   Antigravity bezel -> Antigravity notch -> Hermes window -> Hermes pointer
+#   -> Approval -> Error -> the real Mac Studio -> loops back!
 VIDEO_BEATS = [
-    ("bezel-agy", "Screen edge", 2.6),
-    ("notch-agy", "Camera notch", 2.6),
-    ("window-hermes", "Active window", 2.6),
-    ("pointer-hermes", "Pointer ribbon", 2.6),
-    ("greenlight", "Approval → Touch ID", 2.8),
-    ("error", "Error state", 2.4),
+    ("bezel-agy", "Screen edge", 2.5),
+    ("notch-agy", "Camera notch", 2.4),
+    ("window-hermes", "Active window", 2.5),
+    ("pointer-hermes", "Pointer ribbon", 2.5),
+    ("greenlight", "Waiting for approval", 2.7),
+    ("error", "Error state", 2.2),
 ]
+
+# Beat 7, only when `--studio-window` points at a capture of the real window:
+# the crisp 2x Retina Mac Studio UI centred on the obsidian desktop, breathing
+# with a calm Antigravity bezel glow so it still belongs to the light.
+STUDIO_BEAT = ("studio-ui", "Native Mac Studio", 2.8)
+STUDIO_WINDOW_WIDTH = 1120
+STUDIO_WINDOW_TOP = 118
+STUDIO_GLOW_BASE = 0.40
+STUDIO_GLOW_SWING = 0.18
 
 BG_CENTER = (17, 21, 28)
 BG_EDGE = (4, 5, 8)
@@ -165,7 +178,7 @@ def load_render_items(binary: Path) -> list[dict]:
             "name": "Screen edge",
             "subtitle": "Antigravity spectrum",
             "colors": colors_for("antigravity"),
-            "duration": 2.6,
+            "duration": 2.5,
             "shape": "bezel",
             "lightMode": False,
         },
@@ -174,7 +187,7 @@ def load_render_items(binary: Path) -> list[dict]:
             "name": "Camera notch",
             "subtitle": "--shape notch",
             "colors": colors_for("antigravity"),
-            "duration": 2.6,
+            "duration": 2.4,
             "shape": "notch",
             "lightMode": False,
             "renderWidth": NOTCH_TEX_W,
@@ -186,7 +199,7 @@ def load_render_items(binary: Path) -> list[dict]:
             "name": "Active window",
             "subtitle": "--display window",
             "colors": colors_for("hermes"),
-            "duration": 2.6,
+            "duration": 2.5,
             "shape": "window",
             "lightMode": False,
             "renderWidth": WIN_TEX_W,
@@ -197,7 +210,7 @@ def load_render_items(binary: Path) -> list[dict]:
             "name": "Pointer ribbon",
             "subtitle": "--shape pointer",
             "colors": colors_for("hermes"),
-            "duration": 2.6,
+            "duration": 2.5,
             "shape": "pointer",
             "lightMode": False,
             "scale": PTR_SCALE,
@@ -213,10 +226,10 @@ def load_render_items(binary: Path) -> list[dict]:
         },
         {
             "slug": "greenlight",
-            "name": "Approval → Touch ID",
+            "name": "Waiting for approval",
             "subtitle": "amber hold to emerald wave",
             "colors": colors_for("approval"),
-            "duration": 2.8,
+            "duration": 2.7,
             "shape": "bezel",
             "lightMode": False,
             "greenlight": True,
@@ -226,7 +239,7 @@ def load_render_items(binary: Path) -> list[dict]:
             "name": "Error state",
             "subtitle": "deep crimson recoil",
             "colors": colors_for("error"),
-            "duration": 2.4,
+            "duration": 2.2,
             "shape": "bezel",
             "lightMode": False,
             "motionStyle": 2,
@@ -449,7 +462,7 @@ def make_og_image(frames_dir: Path, out_path: Path) -> None:
     og.convert("RGB").save(out_path)
 
 
-def composite_video_frame(aura_path: Path, item: dict, frame_idx: int, bg_dark: Image.Image) -> Image.Image:
+def composite_video_frame(aura_path: Path, item: dict, frame_idx: int, bg_dark: Image.Image, fps: int) -> Image.Image:
     shape = item["shape"]
     aura = Image.open(aura_path).convert("RGBA")
     img = bg_dark.convert("RGBA")
@@ -465,20 +478,145 @@ def composite_video_frame(aura_path: Path, item: dict, frame_idx: int, bg_dark: 
         img.alpha_composite(aura)
 
     if shape == "pointer":
-        ox, oy = demo_pointer_offset_px(frame_idx / FPS, item["duration"])
+        ox, oy = demo_pointer_offset_px(frame_idx / fps, item["duration"])
         draw_macos_cursor(img, W * 0.5 + ox, H * 0.5 - oy, scale=1.35)
 
     draw_notch_overlay(img)
     return img.convert("RGB")
 
 
+# MARK: - Beat 7 · the real Mac Studio window
+
+def load_studio_window(path: Path) -> Image.Image:
+    """The 2x Retina capture, scaled to its place in the 1920x1080 frame."""
+    if not path.exists():
+        sys.exit(f"studio window capture not found: {path}")
+    img = Image.open(path).convert("RGBA")
+    if img.width < 1400:
+        sys.exit(f"studio window capture is not 2x Retina: {img.width}px wide ({path})")
+    scale = STUDIO_WINDOW_WIDTH / img.width
+    height = max(1, round(img.height * scale))
+    return img.resize((STUDIO_WINDOW_WIDTH, height), Image.Resampling.LANCZOS)
+
+
+def studio_glow_layer(frames_dir: Path) -> Image.Image:
+    """A calm Antigravity bezel glow, taken from the shipped Metal shader."""
+    aura = peak_frame(frames_dir, "bezel-agy").resize((W, H), Image.Resampling.LANCZOS)
+    return aura.filter(ImageFilter.GaussianBlur(radius=12))
+
+
+def studio_plate(studio: Image.Image) -> Image.Image:
+    """Soft macOS drop shadow + the real window, composited once for every frame."""
+    plate = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    x0 = (W - studio.width) // 2
+    y0 = STUDIO_WINDOW_TOP
+    x1, y1 = x0 + studio.width, y0 + studio.height
+    # The window's own 14 pt corners, carried to this scale.
+    radius = max(6, round(14 * studio.width / 880))
+
+    shadow = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    sd = ImageDraw.Draw(shadow)
+    sd.rounded_rectangle((x0 + 8, y0 + 24, x1 - 8, y1 + 26), radius=radius, fill=(0, 0, 0, 200))
+    sd.rounded_rectangle((x0, y0 + 8, x1, y1 + 8), radius=radius, fill=(0, 0, 0, 130))
+    plate.alpha_composite(shadow.filter(ImageFilter.GaussianBlur(radius=26)))
+
+    plate.alpha_composite(studio, (x0, y0))
+
+    # A 1 px specular border keeps the frame legible against the living glow.
+    ImageDraw.Draw(plate).rounded_rectangle(
+        (x0, y0, x1 - 1, y1 - 1),
+        radius=radius,
+        outline=(255, 255, 255, 46),
+        width=max(1, round(studio.width / 880)),
+    )
+    return plate
+
+
+def composite_clip_frames(
+    item: dict,
+    frames_dir: Path,
+    slug: str,
+    bg_dark: Image.Image,
+    fps: int,
+    start: int,
+    count: int,
+) -> list[Image.Image]:
+    """Composites `count` frames of one rendered beat, starting at `start`."""
+    files = sorted((frames_dir / slug).glob("frame_*.png"))
+    if not files:
+        sys.exit(f"no frames rendered for {slug}")
+    stop = min(len(files), start + count)
+    return [
+        composite_video_frame(path, item, index, bg_dark, fps)
+        for index, path in enumerate(files[start:stop], start=start)
+    ]
+
+
+def studio_clip_builder(
+    studio_path: Path,
+    frames_dir: Path,
+    bg_dark: Image.Image,
+    frames: int,
+):
+    """Beat 7: the crisp Studio window, held still while the bezel glow breathes.
+
+    The window itself never moves or scales — it is the only 2x Retina UI in the
+    film, so it stays pixel-exact while the ambient light around it swells once
+    across the beat and returns to where it started (a seamless loop seam).
+    """
+    studio = load_studio_window(studio_path)
+    plate = studio_plate(studio)
+    glow = studio_glow_layer(frames_dir)
+    glow_alpha = glow.getchannel("A")
+
+    def build(start: int, count: int) -> list[Image.Image]:
+        clip: list[Image.Image] = []
+        for index in range(start, min(start + count, frames)):
+            phase = index / max(frames, 1)
+            strength = STUDIO_GLOW_BASE + STUDIO_GLOW_SWING * math.sin(phase * math.tau)
+            lookup = [int(value * strength) for value in range(256)]
+            layer = glow.copy()
+            layer.putalpha(glow_alpha.point(lookup))
+
+            img = bg_dark.convert("RGBA")
+            img.alpha_composite(layer)
+            img.alpha_composite(plate)
+            draw_notch_overlay(img)
+            clip.append(img.convert("RGB"))
+        return clip
+
+    return build
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", default=str(ROOT / "dist" / "agent-lume"))
+    parser.add_argument("--fps", type=int, default=FPS)
+    parser.add_argument("--crf", type=int, default=13)
+    parser.add_argument("--skip-gif", action="store_true")
     parser.add_argument("--keep-frames", action="store_true")
     parser.add_argument("--sheet-only", action="store_true")
     parser.add_argument("--og-out", default=None, help="Optional 1280x640 OG card output path")
+    parser.add_argument(
+        "--studio-window",
+        default=None,
+        help="Optional 2x Retina capture of the real Studio window; adds Beat 7",
+    )
+    parser.add_argument("--poster-out", default=None, help="Optional JPG poster from frame 0.6s")
+    parser.add_argument(
+        "--still-out",
+        default=None,
+        help="Optional JPG still from the middle of Beat 7 (Native Mac Studio)",
+    )
+    parser.add_argument(
+        "--still-time",
+        type=float,
+        default=None,
+        help="Seconds to sample for --still-out (defaults to the Beat 7 midpoint)",
+    )
     args = parser.parse_args()
+    fps = max(24, args.fps)
+    cf = max(6, round(CROSSFADE_SEC * fps))
 
     binary = Path(args.binary)
     if not binary.exists():
@@ -493,6 +631,11 @@ def main() -> None:
 
     items = load_render_items(binary)
     items_by_slug = {it["slug"]: it for it in items}
+    # VIDEO_BEATS is the single source of timing truth: the rendered frame count,
+    # the shader's own duration and the compositor all read these numbers, so a
+    # retimed beat can never disagree with itself.
+    for slug, _, duration in VIDEO_BEATS:
+        items_by_slug[slug]["duration"] = duration
     presets_json = work / "presets.json"
     presets_json.write_text(json.dumps(items, indent=2))
     print(f"items: {', '.join(it['slug'] for it in items)}")
@@ -515,7 +658,7 @@ def main() -> None:
         "--presets", str(presets_json),
         "--width", str(W),
         "--height", str(H),
-        "--fps", str(FPS),
+        "--fps", str(fps),
         "--notch-width", str(NOTCH_W),
         "--notch-height", str(NOTCH_H),
         "--notch-radius", str(NOTCH_R),
@@ -535,64 +678,123 @@ def main() -> None:
 
     bg_dark = background()
 
-    # Composite each beat into a list of RGB frames, then blend smooth 0.33s cross-dissolves
-    # between every beat AND seamlessly across the loop wrap (beat N -> beat 0).
-    clips: list[tuple[str, list[Image.Image]]] = []
-    for slug, label, _ in VIDEO_BEATS:
+    # Composite one beat at a time and write each master frame straight to disk:
+    # a 60 fps 1080p master would otherwise hold several gigabytes of RGB frames
+    # in memory at once, on the same Mac that runs the rest of the desk.
+    builders = []
+    for slug, label, duration in VIDEO_BEATS:
         item = items_by_slug[slug]
-        files = sorted((frames_dir / slug).glob("frame_*.png"))
-        if not files:
-            sys.exit(f"no frames rendered for {slug}")
-        clip_imgs = [composite_video_frame(p, item, idx, bg_dark) for idx, p in enumerate(files)]
-        clips.append((label, clip_imgs))
+        frames_in_beat = max(1, round(duration * fps))
+        builders.append(
+            (
+                label,
+                frames_in_beat,
+                lambda start, count, item=item, slug=slug: composite_clip_frames(
+                    item, frames_dir, slug, bg_dark, fps, start, count
+                ),
+            )
+        )
 
-    # Build seamlessly cross-dissolved master frame list
-    cf = CROSSFADE_FRAMES
-    final_frames: list[Image.Image] = []
-    print("video segments:")
-    for i, (label, clip) in enumerate(clips):
-        start_sec = len(final_frames) / FPS
-        next_clip = clips[(i + 1) % len(clips)][1]
-        # Body of clip (skipping its first `cf` frames which were already blended by the previous beat)
-        body = clip[cf:-cf]
-        print(f"  [{start_sec:4.2f}, '{label}'],  // net {len(body) + cf} frames")
-        final_frames.extend(body)
+    # Beat 7 sits after Error state and hands the loop back to the bezel: the
+    # real Studio window on the same obsidian desktop, so the film ends on the
+    # product rather than on a light cue.
+    if args.studio_window:
+        studio_frames = max(1, round(STUDIO_BEAT[2] * fps))
+        print(f"beat 7: studio-ui ({studio_frames} frames from {args.studio_window})")
+        builders.append(
+            (
+                STUDIO_BEAT[1],
+                studio_frames,
+                studio_clip_builder(
+                    Path(args.studio_window), frames_dir, bg_dark, studio_frames
+                ),
+            )
+        )
+
+    # Build seamlessly cross-dissolved master frames (beat N -> beat N+1, and on
+    # the last beat back into beat 0) one beat at a time.
+    total_frames = 0
+    segments: list[tuple[float, float, float, str]] = []
+    print(f"video segments (fps={fps}, cf={cf} frames = {cf / fps:.4f}s):")
+    for i, (label, beat_frames, build) in enumerate(builders):
+        start_sec = total_frames / fps
+        next_build = builders[(i + 1) % len(builders)][2]
+        # Body of the beat (skipping its first `cf` frames, already blended by the
+        # beat before) plus its own tail, which this beat dissolves out of.
+        body_and_tail = build(cf, beat_frames - cf)
+        body = body_and_tail[: beat_frames - 2 * cf]
+        tail = body_and_tail[beat_frames - 2 * cf :]
+        head = next_build(0, cf)
+
+        fade_start = (total_frames + len(body)) / fps
+        beat_end = (total_frames + len(body) + cf) / fps
+        segments.append((start_sec, fade_start, beat_end, label))
+        print(f"  [{start_sec:.4f}, {fade_start:.4f}, {beat_end:.4f}, '{label}'],")
+
+        for frame in body:
+            frame.save(out_frames_dir / f"{total_frames:04d}.png")
+            total_frames += 1
         # Smooth ease-in-out cross-dissolve into the next beat (and on the last beat, back into beat 0!)
         for k in range(cf):
             t = (k + 1) / (cf + 1)
             alpha = t * t * (3.0 - 2.0 * t)
-            blended = Image.blend(clip[-cf + k], next_clip[k], alpha)
-            final_frames.append(blended)
+            Image.blend(tail[k], head[k], alpha).save(out_frames_dir / f"{total_frames:04d}.png")
+            total_frames += 1
+        del body_and_tail, body, tail, head
 
-    for idx, frame in enumerate(final_frames):
-        frame.save(out_frames_dir / f"{idx:04d}.png")
-
-    print(f"composited {len(final_frames)} frames ({len(final_frames) / FPS:.2f}s seamless loop)")
+    print(f"composited {total_frames} frames ({total_frames / fps:.4f}s seamless loop)")
 
     run(
         [
             "ffmpeg", "-y", "-loglevel", "error",
-            "-framerate", str(FPS),
+            "-framerate", str(fps),
             "-i", str(out_frames_dir / "%04d.png"),
-            "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+            "-c:v", "libx264", "-preset", "slow", "-crf", str(args.crf),
+            "-x264-params", "aq-mode=3:aq-strength=0.9:deblock=-1,-1",
             "-pix_fmt", "yuv420p", "-movflags", "+faststart",
             str(assets / "demo.mp4"),
         ]
     )
-    run(
-        [
+    if not args.skip_gif:
+        run(
+            [
+                "ffmpeg", "-y", "-loglevel", "error",
+                "-framerate", str(fps),
+                "-i", str(out_frames_dir / "%04d.png"),
+                "-vf", "fps=12,scale=860:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=160:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
+                "-loop", "0",
+                str(assets / "demo.gif"),
+            ]
+        )
+
+    # Crisp stills straight from the encoded master, so what is published is
+    # exactly what the video shows.
+    clip = assets / "demo.mp4"
+    if args.poster_out:
+        run([
             "ffmpeg", "-y", "-loglevel", "error",
-            "-framerate", str(FPS),
-            "-i", str(out_frames_dir / "%04d.png"),
-            "-vf", "fps=12,scale=860:-1:flags=lanczos,split[s0][s1];[s0]palettegen=max_colors=160:stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle",
-            "-loop", "0",
-            str(assets / "demo.gif"),
-        ]
-    )
+            "-ss", "0.6", "-i", str(clip), "-frames:v", "1", "-q:v", "1",
+            args.poster_out,
+        ])
+    if args.still_out:
+        studio = next((seg for seg in segments if seg[3] == STUDIO_BEAT[1]), None)
+        sample_at = args.still_time
+        if sample_at is None:
+            sample_at = (studio[0] + studio[2]) / 2 if studio else 0.6
+        run([
+            "ffmpeg", "-y", "-loglevel", "error",
+            "-ss", f"{sample_at:.3f}", "-i", str(clip), "-frames:v", "1", "-q:v", "1",
+            args.still_out,
+        ])
+        print(f"  still at {sample_at:.4f}s -> {args.still_out}")
 
     for name in ("hero.png", "demo.mp4", "demo.gif"):
         path = assets / name
-        print(f"  {name:<10} {path.stat().st_size / 1_000_000:.2f} MB")
+        if path.exists():
+            print(f"  {name:<10} {path.stat().st_size / 1_000_000:.2f} MB")
+    for extra in (args.poster_out, args.still_out):
+        if extra and Path(extra).exists():
+            print(f"  {Path(extra).name:<10} {Path(extra).stat().st_size / 1_000_000:.2f} MB")
 
     if args.keep_frames:
         print(f"frames kept in {work}")
