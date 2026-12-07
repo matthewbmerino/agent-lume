@@ -1,25 +1,39 @@
 # agent-lume
 
-A quiet signal for deep work. Designed like the lume on a dial: native macOS light that speaks only when an AI agent finishes, waits on you, or needs attention — silent, peripheral, and gone the moment you've seen it.
+**A quiet signal for deep work.** Ambient macOS light that glows when your AI coding agent finishes, waits on you, or hits an error — then fades away.
 
-Native Swift. No dependencies, no network, no telemetry. Curves around the MacBook notch (or hugs the notch itself), taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, adapts to Light and Dark Mode, pairs with subtle Force Touch trackpad haptics, defers during full-screen presentations, stays invisible on screen shares, and respects Reduce Motion.
+Native Swift & Metal. Zero dependencies, zero telemetry, zero scary permissions. Curves around the MacBook notch (or hugs the notch itself), taps Liquid Retina XDR / Display P3 at up to 120 Hz ProMotion, adapts to Light and Dark Mode, pairs with subtle Force Touch trackpad haptics, defers during full-screen presentations, stays invisible on screen shares, and respects Reduce Motion.
+
+> **Prefer the native Mac app?** Download the free, Apple-notarized macOS app at **[matthewmerino.com/agent-lume](https://matthewmerino.com/agent-lume/)** or run `brew install --cask matthewbmerino/tap/agent-lume`. This repository is the open-source CLI and core Metal engine (`AgentLumeEngine`).
 
 ![Four views of agent-lume: Screen edge (Antigravity), Camera notch, Active window (Hermes), and Light Mode](assets/hero.png)
 
 <details>
-<summary>Watch 14-second demo</summary>
+<summary>Watch 15-second demo</summary>
 
-![agent-lume seamless 6-beat demo: screen edge, camera notch, active window, pointer ribbon, approval to Touch ID, and error](assets/demo.gif)
+![agent-lume seamless 7-beat demo: screen edge, camera notch, active window, pointer ribbon, waiting on you, error, and native Mac app](assets/demo.gif)
 
-[Download full-resolution MP4](assets/demo.mp4)
+[Download full-resolution 60 fps MP4](assets/demo.mp4)
 
 </details>
 
 ## Install
 
+### Mac App (Free, Apple-notarized)
+
+macOS 14 or later, Apple Silicon — menu bar app, Studio UI, 1-click agent setup, automatic updates, safe for work laptops (zero Screen Recording, Accessibility, Local Network, or iCloud permissions).
+
+- **Direct download:** [matthewmerino.com/agent-lume](https://matthewmerino.com/agent-lume/)
+- **Homebrew Cask:**
+  ```bash
+  brew install --cask matthewbmerino/tap/agent-lume
+  ```
+
+### Open-source CLI
+
 macOS 13 or later, Apple Silicon.
 
-**Homebrew** (recommended):
+**Homebrew:**
 
 ```bash
 brew install matthewbmerino/tap/agent-lume
