@@ -1,6 +1,6 @@
 # agent-lume
 
-A quiet signal for deep work. Lights the edge of your Mac screen when a coding agent finishes, needs input, or fails, then fades.
+A quiet signal for deep work. Glows on your Mac screen when a coding agent finishes, needs input, or fails, then fades.
 
 Native Swift and Metal, no dependencies. It traces the bezel and MacBook notch at up to 120 Hz on ProMotion, and stays hidden from screen shares.
 
