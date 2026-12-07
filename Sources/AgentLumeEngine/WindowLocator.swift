@@ -150,10 +150,19 @@ public enum WindowLocator {
 
     // MARK: Live probe
 
-    /// Every on-screen, non-desktop window the window server will tell us about.
-    public static func liveWindowCandidates() -> [WindowCandidate] {
+    /// Every window the window server will tell us about.
+    ///
+    /// `includingOffscreen: false` keeps the historical on-screen-only scan.
+    /// `true` drops `.optionOnScreenOnly` (keeping `.excludeDesktopElements`), so
+    /// minimized and other-Space windows are visible too. That second query is
+    /// the difference between framing the agent's own window on Space A and
+    /// framing an unrelated Safari window on Space B.
+    public static func liveWindowCandidates(includingOffscreen: Bool = false) -> [WindowCandidate] {
+        let options: CGWindowListOption = includingOffscreen
+            ? [.excludeDesktopElements]
+            : [.optionOnScreenOnly, .excludeDesktopElements]
         guard let raw = CGWindowListCopyWindowInfo(
-            [.optionOnScreenOnly, .excludeDesktopElements],
+            options,
             kCGNullWindowID
         ) as? [[String: Any]] else {
             return []
@@ -211,6 +220,57 @@ public enum WindowLocator {
         guard alpha > minimumAlpha else { return nil }
         guard let height = primaryScreenHeight ?? livePrimaryScreenHeight(), height > 1 else { return nil }
         return cgRectToAppKit(rect, primaryScreenHeight: height)
+    }
+
+    /// True while a window with this server identity still exists — whether or
+    /// not it is on screen.
+    ///
+    /// `liveWindowFrame(for:)` deliberately answers nil for a minimized, hidden
+    /// or other-Space window, because a halo has nowhere to draw. A hold must not
+    /// read that as "the window is gone": switching Spaces or minimizing the
+    /// target is not the human acknowledging the signal. This probe matches the
+    /// identity only, so it is `true` for exactly as long as the window server
+    /// still lists the window.
+    public static func windowExists(_ windowID: CGWindowID) -> Bool {
+        guard windowID != kCGNullWindowID,
+              let raw = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]] else {
+            return false
+        }
+        return raw.contains {
+            ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
+        }
+    }
+
+    /// Resolves one window by server identity even when it is minimized, hidden,
+    /// or on another Space.
+    ///
+    /// Used by hold focus-tracking (`LumePlaybackController`): when a hook hands
+    /// us an explicit `CGWindowID` resolved on another Space, we must keep
+    /// watching *that* window instead of letting an on-screen-only scan fall back
+    /// to whichever unrelated browser happens to be in front on the current Space.
+    public static func trackedWindow(
+        for windowID: CGWindowID,
+        primaryScreenHeight: CGFloat? = nil
+    ) -> TrackedWindow? {
+        guard windowID != kCGNullWindowID,
+              let raw = CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]],
+              let entry = raw.first(where: {
+                  ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
+              }),
+              let pidNumber = entry[kCGWindowOwnerPID as String] as? NSNumber,
+              let bounds = entry[kCGWindowBounds as String] as? [String: Any],
+              let rect = CGRect(dictionaryRepresentation: bounds as CFDictionary),
+              rect.width >= minimumWidth, rect.height >= minimumHeight else {
+            return nil
+        }
+        let pid = pid_t(pidNumber.int32Value)
+        guard pid > 0 else { return nil }
+        guard let height = primaryScreenHeight ?? livePrimaryScreenHeight(), height > 1 else { return nil }
+        return TrackedWindow(
+            windowID: windowID,
+            pid: pid,
+            frameAppKit: cgRectToAppKit(rect, primaryScreenHeight: height)
+        )
     }
 
     /// Height of the primary display in AppKit points. Nil when there is no
@@ -371,12 +431,21 @@ public enum WindowLocator {
     /// The window a hook from `bundleIdentifier` (or `termProgram`) should frame.
     ///
     /// Resolution order:
-    ///   1. The frontmost on-screen qualifying window owned by one of that app's
+    ///   0. `bundleIdentifier` outranks `termProgram`. A hook fired from Cursor's
+    ///      integrated shell reports `TERM_PROGRAM=vscode`, but the window belongs
+    ///      to Cursor, so the real bundle identifier wins (Hermes' `TERM_PROGRAM`
+    ///      may be set by an embedded terminal too).
+    ///   1. The frontmost *on-screen* qualifying window owned by one of that app's
     ///      running processes, never counting this process. A hook reports the
     ///      terminal or editor that spawned it, so the halo lands on the window
     ///      the human is working in — and the front-to-back scan means two
     ///      terminals of the same app still resolve to the one in front.
-    ///   2. `frontmostQualifyingWindow`, when that app has no window on screen.
+    ///   2. Any qualifying window of those processes, on screen or not (another
+    ///      Space, minimized, hidden). An agent on Space A must never frame the
+    ///      frontmost Safari window on Space B just because its own window was
+    ///      not in the on-screen list.
+    ///   3. `frontmostQualifyingWindow`, when that app has no qualifying window
+    ///      at all.
     public static func resolveWindow(
         bundleIdentifier: String?,
         termProgram: String? = nil,
@@ -394,14 +463,20 @@ public enum WindowLocator {
 
         if let candidateBundle {
             let pids = Set(runningPIDsForBundle(candidateBundle)).subtracting([excludingPID])
-            if !pids.isEmpty,
-               let match = all.first(where: {
-                   $0.isOnScreen
-                       && $0.isQualifying
-                       && $0.windowID != kCGNullWindowID
-                       && pids.contains($0.pid)
-               }) {
-                return tracked(match, primaryScreenHeight: height)
+            if !pids.isEmpty {
+                let qualifies: (WindowCandidate) -> Bool = {
+                    $0.isQualifying && $0.windowID != kCGNullWindowID && pids.contains($0.pid)
+                }
+                if let match = all.first(where: { $0.isOnScreen && qualifies($0) }) {
+                    return tracked(match, primaryScreenHeight: height)
+                }
+                // No on-screen window of the agent's own app. Look at every
+                // window, including other Spaces and minimized ones, before
+                // settling for whatever happens to be in front here.
+                let everything = windows ?? liveWindowCandidates(includingOffscreen: true)
+                if let match = everything.first(where: qualifies) {
+                    return tracked(match, primaryScreenHeight: height)
+                }
             }
         }
 

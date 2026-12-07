@@ -347,6 +347,12 @@ public final class ScreenEdgeGlowActuator {
         if requested == [.window], windowFrame == nil {
             requested = [.bezel]
         }
+        // The CoreAnimation pointer fallback is a static pool positioned once at
+        // the cursor, which cannot trail a moving ribbon. A pointer-only hold on
+        // this path becomes a breathing bezel hold instead of a frozen dot.
+        if options.hold, requested == [.pointer] {
+            requested = [.bezel]
+        }
 
         var windows: [NSWindow] = []
         // A window-locked halo is screen-agnostic and resolved once.

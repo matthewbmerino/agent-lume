@@ -251,7 +251,14 @@ extension TestSpec {
             )
             t.equal(resolved?.windowID, 14, "tiny, minimized, non-layer-0 and null-id windows are skipped")
 
-            let onlyJunk = Array(windows.dropLast())
+            // A minimized window of the right app is now a legitimate target for
+            // the off-screen search (see resolveWindowPrefersOwnOffscreenWindow),
+            // so "nothing qualifying" means no qualifying window anywhere.
+            let onlyJunk = [
+                candidate(pid: 501, id: 10, width: 60, height: 40),
+                candidate(pid: 501, id: 12, width: 900, layer: 3),
+                candidate(pid: 501, id: 0, width: 900),
+            ]
             t.isNil(
                 WindowLocator.resolveWindow(
                     bundleIdentifier: "com.apple.Terminal",
@@ -381,6 +388,276 @@ extension TestSpec {
             t.expect(
                 FocusDismissPolicy.shouldCheckFocus(now: 2, lastCheckAt: 1, interval: .nan),
                 "a non-finite interval falls back to the default cadence"
+            )
+        },
+
+        // MARK: - Off-screen / other-Space resolution
+
+        TestCase("resolveWindowPrefersOwnOffscreenWindow") { t in
+            // Space A: the agent's terminal, minimized. Space B: Safari, in front.
+            // The halo must frame the terminal the agent actually runs in, not
+            // whatever happens to be frontmost on the current Space.
+            let windows = [
+                candidate(pid: 603, id: 43, width: 1_600),
+                candidate(pid: 601, id: 41, width: 1_200, isOnScreen: false),
+            ]
+            let pids: (String) -> [pid_t] = { $0 == "com.apple.Terminal" ? [601] : [] }
+
+            let own = WindowLocator.resolveWindow(
+                bundleIdentifier: "com.apple.Terminal",
+                excludingPID: 900,
+                windows: windows,
+                primaryScreenHeight: 1_000,
+                runningPIDsForBundle: pids
+            )
+            t.equal(own?.windowID, 41, "the agent's own off-screen window outranks an on-screen stranger")
+            t.equal(own?.pid, 601, "the off-screen match keeps its owner pid")
+
+            // An on-screen window of the hinted app still wins over an off-screen
+            // one: the Space the human is looking at comes first.
+            let mixed = [
+                candidate(pid: 601, id: 41, width: 1_200, isOnScreen: false),
+                candidate(pid: 601, id: 42, width: 800),
+                candidate(pid: 603, id: 43, width: 1_600),
+            ]
+            t.equal(
+                WindowLocator.resolveWindow(
+                    bundleIdentifier: "com.apple.Terminal",
+                    excludingPID: 900,
+                    windows: mixed,
+                    primaryScreenHeight: 1_000,
+                    runningPIDsForBundle: pids
+                )?.windowID,
+                42,
+                "an on-screen window of the same app is preferred"
+            )
+
+            // Cursor's integrated shell reports TERM_PROGRAM=vscode. The real
+            // bundle identifier must win, even when only VS Code's window is on
+            // screen and Cursor's is on another Space.
+            let editors = [
+                candidate(pid: 701, id: 71, width: 1_400),
+                candidate(pid: 702, id: 72, width: 1_300, isOnScreen: false),
+            ]
+            let editorPIDs: (String) -> [pid_t] = {
+                $0 == "com.microsoft.VSCode" ? [701]
+                    : ($0 == "com.todesktop.230313mzl4w4u92" ? [702] : [])
+            }
+            t.equal(
+                WindowLocator.resolveWindow(
+                    bundleIdentifier: "com.todesktop.230313mzl4w4u92",
+                    termProgram: "vscode",
+                    excludingPID: 900,
+                    windows: editors,
+                    primaryScreenHeight: 1_000,
+                    runningPIDsForBundle: editorPIDs
+                )?.windowID,
+                72,
+                "Cursor's bundle identifier outranks TERM_PROGRAM=vscode"
+            )
+
+            // Only when the hinted app owns no qualifying window anywhere does
+            // the halo fall back to the frontmost window.
+            let noAgentWindow = [
+                candidate(pid: 601, id: 41, width: 60, height: 40, isOnScreen: false),
+                candidate(pid: 603, id: 43, width: 1_600),
+            ]
+            t.equal(
+                WindowLocator.resolveWindow(
+                    bundleIdentifier: "com.apple.Terminal",
+                    excludingPID: 900,
+                    windows: noAgentWindow,
+                    primaryScreenHeight: 1_000,
+                    runningPIDsForBundle: pids
+                )?.windowID,
+                43,
+                "the frontmost fallback is last, never before the off-screen search"
+            )
+        },
+
+        // MARK: - Pointer Ribbon hold
+
+        TestCase("pointerRibbonHoldPolicy") { t in
+            // `dismissOnInteraction` is the one hold that never downgrades, even
+            // when the target window is already in front.
+            t.expect(
+                FocusDismissPolicy.keepsHoldForInteraction(hold: true, dismissOnInteraction: true),
+                "a pointer hold keeps holding until a click"
+            )
+            t.expect(
+                !FocusDismissPolicy.keepsHoldForInteraction(hold: false, dismissOnInteraction: true),
+                "a timed cue has no hold to keep"
+            )
+            t.expect(
+                !FocusDismissPolicy.keepsHoldForInteraction(hold: true, dismissOnInteraction: false),
+                "a plain hold does not take the interaction path"
+            )
+            t.expect(
+                !FocusDismissPolicy.shouldDowngradeHold(
+                    hold: true,
+                    dismissOnWindowFocus: true,
+                    dismissOnInteraction: true,
+                    isTargetFocused: true
+                ),
+                "an already-focused pointer ribbon is never downgraded to timed playback"
+            )
+            t.expect(
+                FocusDismissPolicy.shouldDowngradeHold(
+                    hold: true,
+                    dismissOnWindowFocus: true,
+                    dismissOnInteraction: false,
+                    isTargetFocused: true
+                ),
+                "the approval hold keeps its exact old downgrade rule"
+            )
+
+            // Starting focus: no target or an already-frontmost target both mean
+            // "any click is the acknowledgement".
+            t.expect(
+                FocusDismissPolicy.startedAlreadyFocused(hasTarget: false, isTargetFocused: false),
+                "an unresolvable target starts already-focused"
+            )
+            t.expect(
+                FocusDismissPolicy.startedAlreadyFocused(hasTarget: true, isTargetFocused: true),
+                "a target already in front starts already-focused"
+            )
+            t.expect(
+                !FocusDismissPolicy.startedAlreadyFocused(hasTarget: true, isTargetFocused: false),
+                "a background target waits for the human to focus it"
+            )
+
+            // Focus probe: an existing off-screen window keeps holding; only a
+            // closed window or a real focus change dissolves.
+            t.expect(
+                !FocusDismissPolicy.dissolvesOnFocusProbe(
+                    startedAlreadyFocused: false,
+                    isTargetFocused: false,
+                    windowExists: true
+                ),
+                "a minimized or other-Space window keeps the hold alive"
+            )
+            t.expect(
+                FocusDismissPolicy.dissolvesOnFocusProbe(
+                    startedAlreadyFocused: false,
+                    isTargetFocused: true,
+                    windowExists: true
+                ),
+                "focusing the background target dissolves the hold"
+            )
+            t.expect(
+                FocusDismissPolicy.dissolvesOnFocusProbe(
+                    startedAlreadyFocused: false,
+                    isTargetFocused: false,
+                    windowExists: false
+                ),
+                "a genuinely closed window ends the hold"
+            )
+            t.expect(
+                !FocusDismissPolicy.dissolvesOnFocusProbe(
+                    startedAlreadyFocused: true,
+                    isTargetFocused: true,
+                    windowExists: true
+                ),
+                "an already-focused ribbon waits for a click, not a focus change"
+            )
+
+            // Click grace debounce: an in-flight click that started the run must
+            // not eat the ribbon immediately.
+            t.expect(
+                !FocusDismissPolicy.clickDissolves(
+                    elapsed: 0.1,
+                    hasFocusTarget: false,
+                    insideTargetFrame: true
+                ),
+                "a click during the grace window is ignored"
+            )
+            t.expect(
+                !FocusDismissPolicy.clickDissolves(
+                    elapsed: 0.3499,
+                    hasFocusTarget: true,
+                    insideTargetFrame: true
+                ),
+                "the grace window lasts the full 0.35 s"
+            )
+            t.expect(
+                FocusDismissPolicy.clickDissolves(
+                    elapsed: 0.35,
+                    hasFocusTarget: false,
+                    insideTargetFrame: false
+                ),
+                "after the grace window any click ends a ribbon with no target"
+            )
+            t.expect(
+                FocusDismissPolicy.clickDissolves(
+                    elapsed: 0.5,
+                    hasFocusTarget: true,
+                    insideTargetFrame: true
+                ),
+                "a click inside the target window ends the ribbon"
+            )
+            t.expect(
+                !FocusDismissPolicy.clickDissolves(
+                    elapsed: 0.5,
+                    hasFocusTarget: true,
+                    insideTargetFrame: false
+                ),
+                "a click outside the target window leaves the ribbon alone"
+            )
+            t.expect(
+                !FocusDismissPolicy.clickDissolves(
+                    elapsed: .nan,
+                    hasFocusTarget: false,
+                    insideTargetFrame: true
+                ),
+                "a non-finite clock never dissolves on a click"
+            )
+
+            // A null identity is never a live window, and the probe short-circuits
+            // before touching the window server.
+            t.expect(
+                !WindowLocator.windowExists(kCGNullWindowID),
+                "a null window id never exists"
+            )
+        },
+
+        // MARK: - Sleep / lock pause
+
+        TestCase("holdSleepPauseClockShift") { t in
+            t.equal(
+                FocusDismissPolicy.shiftAfterSleep(10, pausedAt: 50, resumedAt: 80),
+                40,
+                "a 30 s sleep shifts the start clock by exactly 30 s"
+            )
+            t.equal(
+                FocusDismissPolicy.shiftAfterSleep(9.88, pausedAt: 50, resumedAt: 80),
+                39.88,
+                "the focus probe clock shifts by the same amount"
+            )
+            t.equal(
+                FocusDismissPolicy.shiftAfterSleep(10, pausedAt: 50, resumedAt: 50),
+                10,
+                "a zero-length pause changes nothing"
+            )
+            t.equal(
+                FocusDismissPolicy.shiftAfterSleep(10, pausedAt: 80, resumedAt: 50),
+                10,
+                "a backwards clock never rewinds a hold"
+            )
+            t.equal(
+                FocusDismissPolicy.shiftAfterSleep(10, pausedAt: .nan, resumedAt: 50),
+                10,
+                "a non-finite pause timestamp is ignored"
+            )
+            // A two-minute hold paused for eight minutes at t=100 must still have
+            // its full two minutes left after the wake at t=600: the session
+            // shifts its start clock to 510, so only 90 awake seconds elapsed.
+            t.expect(
+                !FocusDismissPolicy.shouldRelease(
+                    now: 600,
+                    startTime: FocusDismissPolicy.shiftAfterSleep(10, pausedAt: 100, resumedAt: 600),
+                    maxHoldSeconds: 120
+                ),
+                "sleep time never burns maxHoldSeconds"
             )
         },
 
