@@ -507,6 +507,33 @@ public enum WindowLocator {
         return front.windowID == windowID
     }
 
+    /// True when `point` (AppKit bottom-left coordinates) falls inside any
+    /// qualifying on-screen window owned by `ownerPID`.
+    ///
+    /// Used by Pointer Ribbon click/scroll dismissal so multi-window apps
+    /// (e.g. two editor or terminal windows across monitors) dissolve when the
+    /// user clicks any window of the agent's app, while still ignoring clicks on
+    /// an unrelated browser on another monitor.
+    public static func containsPointInAppWindow(
+        _ point: CGPoint,
+        ownerPID: pid_t,
+        windows: [WindowCandidate]? = nil,
+        primaryScreenHeight: CGFloat? = nil
+    ) -> Bool {
+        guard ownerPID > 0,
+              let height = primaryScreenHeight ?? livePrimaryScreenHeight(),
+              height > 1 else {
+            return false
+        }
+        let all = windows ?? liveWindowCandidates()
+        return all.contains { candidate in
+            candidate.pid == ownerPID
+                && candidate.isOnScreen
+                && candidate.isQualifying
+                && cgRectToAppKit(candidate.boundsCG, primaryScreenHeight: height).contains(point)
+        }
+    }
+
     private static func tracked(_ candidate: WindowCandidate, primaryScreenHeight: CGFloat) -> TrackedWindow {
         TrackedWindow(
             windowID: candidate.windowID,

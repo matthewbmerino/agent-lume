@@ -679,6 +679,142 @@ extension TestSpec {
                 "the default maxHoldSeconds: 120 caps a hold at two minutes"
             )
         },
+
+        // MARK: - Zero-TCC HID interaction dismiss
+
+        TestCase("hidInteractionDismissPolicy") { t in
+            // Event before cue start: never dissolves.
+            t.expect(
+                !FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: 0.5,
+                    secondsSinceInteraction: 0.6,
+                    hasFocusTarget: true,
+                    isTargetFocused: true
+                ),
+                "an interaction before cue start is ignored"
+            )
+            // Event inside the 0.35 s grace window: never dissolves.
+            t.expect(
+                !FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: 0.5,
+                    secondsSinceInteraction: 0.3,
+                    hasFocusTarget: true,
+                    isTargetFocused: true
+                ),
+                "an interaction inside the grace window is ignored"
+            )
+            // Fresh post-grace click or key press inside the focused target app: dissolves!
+            t.expect(
+                FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: 2.08,
+                    secondsSinceInteraction: 0.08,
+                    hasFocusTarget: true,
+                    isTargetFocused: true
+                ),
+                "a post-grace click or keypress in the focused target dissolves immediately"
+            )
+            // Fresh post-grace click or key press in another app (e.g. Chrome): stays alive!
+            t.expect(
+                !FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: 2.08,
+                    secondsSinceInteraction: 0.08,
+                    hasFocusTarget: true,
+                    isTargetFocused: false
+                ),
+                "interacting in another app never dissolves the target agent's ribbon"
+            )
+            // Stale event (> 1.0 s old): ignored so wake/switch cannot trigger false dismiss.
+            t.expect(
+                !FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: 5.0,
+                    secondsSinceInteraction: 1.5,
+                    hasFocusTarget: true,
+                    isTargetFocused: true
+                ),
+                "a stale HID event older than recentInteractionWindow is ignored"
+            )
+            // Unresolvable target: any fresh post-grace interaction dissolves.
+            t.expect(
+                FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: 1.0,
+                    secondsSinceInteraction: 0.05,
+                    hasFocusTarget: false,
+                    isTargetFocused: false
+                ),
+                "when no window resolved, any fresh post-grace interaction dissolves"
+            )
+            // Non-finite / negative guards.
+            t.expect(
+                !FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: .nan,
+                    secondsSinceInteraction: 0.05,
+                    hasFocusTarget: false,
+                    isTargetFocused: true
+                ),
+                "NaN elapsed never dissolves"
+            )
+            t.expect(
+                !FocusDismissPolicy.hidInteractionDissolves(
+                    elapsed: 2.0,
+                    secondsSinceInteraction: -0.1,
+                    hasFocusTarget: false,
+                    isTargetFocused: true
+                ),
+                "negative event age never dissolves"
+            )
+
+            // Multi-window app hit test across two displays (AppKit bottom-left).
+            let multi = [
+                WindowCandidate(
+                    pid: 500,
+                    layer: 0,
+                    boundsCG: CGRect(x: 0, y: 33, width: 1512, height: 949),
+                    windowID: 101,
+                    isOnScreen: true
+                ),
+                WindowCandidate(
+                    pid: 500,
+                    layer: 0,
+                    boundsCG: CGRect(x: 1512, y: 0, width: 2304, height: 1440),
+                    windowID: 102,
+                    isOnScreen: true
+                ),
+                WindowCandidate(
+                    pid: 600,
+                    layer: 0,
+                    boundsCG: CGRect(x: 1512, y: 0, width: 1000, height: 800),
+                    windowID: 201,
+                    isOnScreen: true
+                ),
+            ]
+            t.expect(
+                WindowLocator.containsPointInAppWindow(
+                    CGPoint(x: 800, y: 400),
+                    ownerPID: 500,
+                    windows: multi,
+                    primaryScreenHeight: 982
+                ),
+                "point inside primary-display window of multi-window app matches"
+            )
+            t.expect(
+                WindowLocator.containsPointInAppWindow(
+                    CGPoint(x: 2000, y: 100),
+                    ownerPID: 500,
+                    windows: multi,
+                    primaryScreenHeight: 982
+                ),
+                "point inside external-display window of multi-window app matches"
+            )
+            t.expect(
+                !WindowLocator.containsPointInAppWindow(
+                    CGPoint(x: 800, y: 400),
+                    ownerPID: 600,
+                    windows: multi,
+                    primaryScreenHeight: 982
+                ),
+                "point outside pid 600's windows does not match"
+            )
+        },
     ]
 
     // MARK: - Fixtures

@@ -87,8 +87,12 @@ public final class LumePlaybackController {
             hold: options.hold,
             dismissOnInteraction: dismissOnInteraction
         )
-        let targetFocused = windowTarget.map {
-            $0.isTrackable && WindowLocator.isWindowFocused($0.windowID, ownerPID: $0.pid)
+        let targetFocused = windowTarget.map { target in
+            guard target.isTrackable else { return false }
+            if interactionHold {
+                return NSWorkspace.shared.frontmostApplication?.processIdentifier == target.pid
+            }
+            return WindowLocator.isWindowFocused(target.windowID, ownerPID: target.pid)
         } ?? false
 
         var effective = options
@@ -268,6 +272,12 @@ public enum FocusDismissPolicy {
         return isTargetFocused
     }
 
+    /// Maximum age of a polled HID event that still counts as a live
+    /// interaction during the 8 Hz focus probe (0.12 s cadence): gives >8×
+    /// headroom for scheduling jitter while ensuring stale pre-sleep or
+    /// prior-app events never trigger a false dismissal.
+    public static let recentInteractionWindow: TimeInterval = 1.0
+
     /// True when a mouse-down ends the ribbon.
     ///
     /// Clicks inside the grace window never count. After it, any click ends a
@@ -280,6 +290,26 @@ public enum FocusDismissPolicy {
     ) -> Bool {
         guard elapsed.isFinite, elapsed >= clickGraceSeconds else { return false }
         return !hasFocusTarget || insideTargetFrame
+    }
+
+    /// True when a zero-TCC HID idle-time query (`CGEventSource.secondsSinceLastEventType`)
+    /// proves a real click, key press, or scroll happened strictly after the
+    /// grace window while the human was interacting with the target app.
+    public static func hidInteractionDissolves(
+        elapsed: TimeInterval,
+        secondsSinceInteraction: TimeInterval,
+        hasFocusTarget: Bool,
+        isTargetFocused: Bool
+    ) -> Bool {
+        guard elapsed.isFinite,
+              secondsSinceInteraction.isFinite,
+              secondsSinceInteraction >= 0,
+              secondsSinceInteraction <= recentInteractionWindow,
+              elapsed >= clickGraceSeconds,
+              (elapsed - secondsSinceInteraction) >= clickGraceSeconds else {
+            return false
+        }
+        return !hasFocusTarget || isTargetFocused
     }
 
     /// Shifts a clock forward by the time spent asleep. Non-finite inputs and
@@ -547,22 +577,89 @@ final class PlaybackSession {
     }
 
     /// One throttled probe: dissolve when the human has focused the window we
-    /// were waiting for, or when that window is genuinely closed. A window on
-    /// another Space or minimized still exists, so the hold survives the switch.
+    /// were waiting for, when that window is genuinely closed, or (for a Pointer
+    /// Ribbon hold) when a zero-TCC HID idle-time query detects a click, key
+    /// press, or scroll in the target app. A window on another Space or
+    /// minimized still exists, so the hold survives the switch.
     private func checkFocus(now: CFTimeInterval = CACurrentMediaTime()) {
-        guard !finished, fadeStart == nil, let focusTarget else { return }
+        guard !finished, fadeStart == nil, (focusTarget != nil || interactionHold) else { return }
         lastFocusCheckAt = now
-        let focused = WindowLocator.isWindowFocused(focusTarget.windowID, ownerPID: focusTarget.pid)
-        let exists = WindowLocator.windowExists(focusTarget.windowID)
-        if startedAlreadyFocused && !focused {
-            startedAlreadyFocused = false
+
+        let focused: Bool
+        if let focusTarget {
+            if interactionHold {
+                focused = NSWorkspace.shared.frontmostApplication?.processIdentifier == focusTarget.pid
+            } else {
+                focused = WindowLocator.isWindowFocused(focusTarget.windowID, ownerPID: focusTarget.pid)
+            }
+            let exists = WindowLocator.windowExists(focusTarget.windowID)
+            if startedAlreadyFocused && !focused {
+                startedAlreadyFocused = false
+            }
+            if FocusDismissPolicy.dissolvesOnFocusProbe(
+                startedAlreadyFocused: startedAlreadyFocused,
+                isTargetFocused: focused,
+                windowExists: exists
+            ) {
+                dissolve()
+                return
+            }
+        } else {
+            focused = false
         }
-        if FocusDismissPolicy.dissolvesOnFocusProbe(
-            startedAlreadyFocused: startedAlreadyFocused,
-            isTargetFocused: focused,
-            windowExists: exists
-        ) {
-            dissolve()
+
+        guard interactionHold else { return }
+        let elapsed = now - startTime
+        let keyAge = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+        let clickAge = min(
+            CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .leftMouseDown),
+            min(
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .rightMouseDown),
+                CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .otherMouseDown)
+            )
+        )
+        let scrollAge = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .scrollWheel)
+
+        if let focusTarget {
+            // Typing goes directly to the focused app, so any post-grace keyDown
+            // while the agent's app is in front is an unambiguous interaction.
+            if FocusDismissPolicy.hidInteractionDissolves(
+                elapsed: elapsed,
+                secondsSinceInteraction: keyAge,
+                hasFocusTarget: true,
+                isTargetFocused: focused
+            ) {
+                dissolve()
+                return
+            }
+            // Clicks and scrolls additionally verify the cursor is over a window
+            // of the target app so a click on an external-monitor browser right
+            // before macOS switches focus never falsely clears the ribbon.
+            let pointerAge = min(clickAge, scrollAge)
+            let insideApp = focused && WindowLocator.containsPointInAppWindow(
+                NSEvent.mouseLocation,
+                ownerPID: focusTarget.pid
+            )
+            if FocusDismissPolicy.hidInteractionDissolves(
+                elapsed: elapsed,
+                secondsSinceInteraction: pointerAge,
+                hasFocusTarget: true,
+                isTargetFocused: insideApp
+            ) {
+                dissolve()
+                return
+            }
+        } else {
+            let anyAge = min(keyAge, min(clickAge, scrollAge))
+            if FocusDismissPolicy.hidInteractionDissolves(
+                elapsed: elapsed,
+                secondsSinceInteraction: anyAge,
+                hasFocusTarget: false,
+                isTargetFocused: false
+            ) {
+                dissolve()
+                return
+            }
         }
     }
 
@@ -591,16 +688,18 @@ final class PlaybackSession {
     }
 
     /// A real mouse-down after the grace window ends the ribbon: anywhere when no
-    /// window resolved, and inside the target window's live frame when that
-    /// window is actually in front (so clicking an occluding browser sitting on
+    /// window resolved, and inside any on-screen window of the target app when
+    /// that app is actually in front (so clicking an occluding browser sitting on
     /// top of the target's coordinates does not falsely dismiss the ribbon).
     private func handleMouseClick(now: CFTimeInterval = CACurrentMediaTime()) {
         guard interactionHold, !finished, fadeStart == nil else { return }
         var insideTarget = false
         if let focusTarget,
-           WindowLocator.isWindowFocused(focusTarget.windowID, ownerPID: focusTarget.pid),
-           let frame = WindowLocator.liveWindowFrame(for: focusTarget.windowID) {
-            insideTarget = frame.contains(NSEvent.mouseLocation)
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == focusTarget.pid {
+            insideTarget = WindowLocator.containsPointInAppWindow(
+                NSEvent.mouseLocation,
+                ownerPID: focusTarget.pid
+            )
         }
         guard FocusDismissPolicy.clickDissolves(
             elapsed: now - startTime,
@@ -699,9 +798,9 @@ final class PlaybackSession {
             dissolve()
             return
         }
-        // A focus-watching hold also ends the instant the human focuses the
-        // target window or that window goes away.
-        if focusTarget != nil,
+        // A focus-watching or interaction hold also ends the instant the human
+        // focuses/interacts with the target window or that window goes away.
+        if (focusTarget != nil || interactionHold),
            FocusDismissPolicy.shouldCheckFocus(
                now: now,
                lastCheckAt: lastFocusCheckAt,

@@ -1758,12 +1758,9 @@ enum MetalBorderAura {
     /// `CausticUniforms` payload is written in exactly one place.
     struct FrameContext {
         let queue: MTLCommandQueue
-        /// Shifted forward on wake so sleep time never counts against a hold.
-        var startTime: CFTimeInterval
+        let startTime: CFTimeInterval
         let shaderDuration: Float
-        /// Re-read from `OverlayEtiquette.liveReduceMotion()` every frame, so
-        /// toggling Reduce Motion calms a live ribbon immediately.
-        var reduceMotion: Bool
+        let reduceMotion: Bool
         let lightMode: Bool
         let motionStyle: AuraMotionStyle
         let palette: (Float) -> [SIMD4<Float>]
