@@ -947,6 +947,83 @@ extension TestSpec {
                 "click that switched focus to another app never dissolves"
             )
         },
+
+        TestCase("focusAndPointZOrderOcclusion") { t in
+            // Multi-monitor / Stage Manager: a foreign layer-0 window sorted
+            // ahead of ownerPID's frontmost window does NOT stop isWindowFocused
+            // when frontmostPID == ownerPID and ownerPID's top qualifying window
+            // matches windowID.
+            let multiMonitor = [
+                candidate(pid: 603, id: 90, width: 1_200, height: 800),
+                candidate(pid: 519, id: 11, width: 900, height: 600),
+                candidate(pid: 519, id: 12, width: 900, height: 600),
+            ]
+            t.expect(
+                WindowLocator.isWindowFocused(11, ownerPID: 519, frontmostPID: 519, windows: multiMonitor),
+                "ownerPID's frontmost qualifying window is focused even if a foreign window sorts earlier"
+            )
+            t.expect(
+                !WindowLocator.isWindowFocused(12, ownerPID: 519, frontmostPID: 519, windows: multiMonitor),
+                "ownerPID's second window is still not focused while its first window is in front"
+            )
+
+            // Z-order hit-testing: an occluding browser window in front of
+            // ownerPID's window at the cursor point must NOT look through to
+            // the hidden target app underneath.
+            let occluded = [
+                // Agent Lume's own transparent overlay sits above everything and
+                // must be ignored via excludingPID.
+                WindowCandidate(
+                    pid: 999,
+                    layer: 25,
+                    boundsCG: CGRect(x: 0, y: 0, width: 1_512, height: 982),
+                    alpha: 1.0,
+                    windowID: 1,
+                    isOnScreen: true
+                ),
+                // Occluding browser window in front.
+                WindowCandidate(
+                    pid: 603,
+                    layer: 0,
+                    boundsCG: CGRect(x: 100, y: 100, width: 800, height: 600),
+                    alpha: 1.0,
+                    windowID: 2,
+                    isOnScreen: true
+                ),
+                // Target app behind the browser.
+                WindowCandidate(
+                    pid: 519,
+                    layer: 0,
+                    boundsCG: CGRect(x: 0, y: 0, width: 1_400, height: 900),
+                    alpha: 1.0,
+                    windowID: 3,
+                    isOnScreen: true
+                ),
+            ]
+            // Point (400, 600) AppKit -> (400, 382) CG: hits browser (603) first.
+            t.expect(
+                !WindowLocator.containsPointInAppWindow(
+                    CGPoint(x: 400, y: 600),
+                    ownerPID: 519,
+                    excludingPID: 999,
+                    windows: occluded,
+                    primaryScreenHeight: 982
+                ),
+                "an occluding window in front blocks hit-testing into a hidden target window underneath"
+            )
+            // Point (50, 900) AppKit -> (50, 82) CG: outside browser, hits target app (519)
+            // after skipping our own overlay (excludingPID: 999).
+            t.expect(
+                WindowLocator.containsPointInAppWindow(
+                    CGPoint(x: 50, y: 900),
+                    ownerPID: 519,
+                    excludingPID: 999,
+                    windows: occluded,
+                    primaryScreenHeight: 982
+                ),
+                "exposed region of target app matches after skipping excludingPID overlay"
+            )
+        },
     ]
 
     // MARK: - Fixtures

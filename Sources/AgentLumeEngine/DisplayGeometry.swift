@@ -1417,7 +1417,7 @@ public enum OverlayEtiquette {
         guard let primary = screens.first, primary.height > 1 else { return false }
         let screensCG = screens.map { WindowLocator.appKitRectToCG($0, primaryScreenHeight: primary.height) }
         let windows = WindowLocator.liveWindowCandidates().filter {
-            $0.pid == pid && $0.layer == 0 && $0.alpha > 0.05
+            $0.pid == pid && $0.layer >= 0 && $0.alpha > 0.05
         }
         return windows.contains { frameCoversWholeScreen($0.boundsCG, screens: screensCG) }
     }

@@ -178,7 +178,9 @@ public enum WindowLocator {
             guard pid > 0 else { return nil }
             let alpha = (entry[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1.0
             let windowID = (entry[kCGWindowNumber as String] as? NSNumber)?.uint32Value ?? kCGNullWindowID
-            let onScreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true
+            // CoreGraphics omits `kCGWindowIsOnscreen` for off-screen, minimized,
+            // and other-Space windows when `.optionOnScreenOnly` is not set.
+            let onScreen = (entry[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false
             return WindowCandidate(
                 pid: pid,
                 layer: layerNumber.intValue,
@@ -535,21 +537,23 @@ public enum WindowLocator {
         guard let frontmostPID, frontmostPID == ownerPID else { return false }
         guard windowID != kCGNullWindowID else { return true }
         let all = windows ?? liveWindowCandidates()
-        guard let front = all.first(where: { $0.isOnScreen && $0.isQualifying }) else { return false }
+        guard let front = all.first(where: { $0.pid == ownerPID && $0.isOnScreen && $0.isQualifying }) else { return false }
         return front.windowID == windowID
     }
 
-    /// True when `point` (AppKit bottom-left coordinates) falls inside any
-    /// opaque on-screen window owned by `ownerPID` (including sheets, popovers,
-    /// and dialogs owned by a frontmost Electron or native app).
+    /// True when `point` (AppKit bottom-left coordinates) hits an opaque
+    /// on-screen window owned by `ownerPID` as the **topmost** visible window
+    /// at that point (front-to-back z-order, skipping this process's click-through
+    /// overlays and desktop elements).
     ///
-    /// Used by Pointer Ribbon click/scroll dismissal so multi-window apps
-    /// (e.g. two editor or terminal windows across monitors) dissolve when the
-    /// user clicks any window of the agent's app, while still ignoring clicks on
-    /// an unrelated browser on another monitor.
+    /// Checking z-order prevents scrolling or clicking an occluding browser on
+    /// another monitor from falsely dismissing a hold for an occluded target app
+    /// underneath it, while still matching sheets, popovers, and dialogs owned
+    /// by a frontmost Electron or native app.
     public static func containsPointInAppWindow(
         _ point: CGPoint,
         ownerPID: pid_t,
+        excludingPID: pid_t = getpid(),
         windows: [WindowCandidate]? = nil,
         primaryScreenHeight: CGFloat? = nil
     ) -> Bool {
@@ -559,14 +563,18 @@ public enum WindowLocator {
             return false
         }
         let all = windows ?? liveWindowCandidates()
-        return all.contains { candidate in
-            candidate.pid == ownerPID
+        guard let topmost = all.first(where: { candidate in
+            candidate.pid != excludingPID
                 && candidate.isOnScreen
+                && candidate.layer >= 0
                 && candidate.alpha > minimumAlpha
                 && candidate.boundsCG.width >= 20
                 && candidate.boundsCG.height >= 20
                 && cgRectToAppKit(candidate.boundsCG, primaryScreenHeight: height).contains(point)
+        }) else {
+            return false
         }
+        return topmost.pid == ownerPID
     }
 
     private static func tracked(_ candidate: WindowCandidate, primaryScreenHeight: CGFloat) -> TrackedWindow {

@@ -540,13 +540,21 @@ enum MetalBorderAura {
             return float4(0.0);
         }
 
-        // A dissolving window rides in on the sign of `edrHeadroom`; while it
-        // fades the SDR path runs, so the 192-byte layout stays untouched.
+        // A dissolving window rides in on the sign of `edrHeadroom` so the
+        // 192-byte layout stays untouched:
+        //   [-1, 0)  -> SDR fade, visibility = -edrHeadroom
+        //   < -1     -> EDR fade (linear extendedDisplayP3 layer!), visibility = -(edrHeadroom + 1.0)
         float visibility = 1.0;
         float headroom = u.edrHeadroom;
-        if (headroom < 0.0) {
+        bool linearOutput = (headroom > 1.0);
+        if (headroom < -1.0) {
+            visibility = clamp(-(headroom + 1.0), 0.0, 1.0);
+            headroom = 1.0;
+            linearOutput = true;
+        } else if (headroom < 0.0) {
             visibility = clamp(-headroom, 0.0, 1.0);
             headroom = 1.0;
+            linearOutput = false;
         }
 
         float scale = max(-u.notchScale - 100.0, 1.0);
@@ -716,7 +724,7 @@ enum MetalBorderAura {
             alpha *= 1.0 - smoothstep(0.0, 1.5, dWin);
         }
 
-        if (headroom > 1.0) {
+        if (linearOutput) {
             float3 outCol = srgbToLinear(clamp(col, 0.0, 1.0));
             float lift = clamp(headroom, 1.0, 1.75);
             float specularMask = clamp(rim * 0.78 + filament * 0.55, 0.0, 1.0);
@@ -1343,7 +1351,7 @@ enum MetalBorderAura {
         let duration = ScreenEdgeGlowActuator.playbackSeconds(options.durationMs)
         // Every pointer surface flows fluidly with and around the live cursor,
         // however many other surfaces share the cue.
-        let tracksPointer = surfaces.contains(.pointer) && options.display != .window
+        let tracksPointer = surfaces.contains(.pointer)
         let loop = RenderLoop(
             items: items,
             queue: environment.queue,
@@ -1376,8 +1384,39 @@ enum MetalBorderAura {
         return loop.presentedFrames > 0
     }
 
-    /// Device, shader library and SDR pipeline, resolved once. Any failure logs and
-    /// returns nil so the caller falls back to the CoreAnimation aurora border.
+    /// Process-wide cache of the compiled Metal shader library, command queue,
+    /// and pipelines, keyed by GPU registry ID. Eliminates per-cue 1,035-line
+    /// MSL compilation stalls on the main thread when cues start or supersede.
+    private final class CompiledPipelineCache {
+        let registryID: UInt64
+        let device: MTLDevice
+        let queue: MTLCommandQueue
+        let vertexFunction: MTLFunction
+        let fragmentFunction: MTLFunction
+        let sdrPipeline: MTLRenderPipelineState
+        var edrPipeline: MTLRenderPipelineState?
+
+        init(
+            device: MTLDevice,
+            queue: MTLCommandQueue,
+            vertexFunction: MTLFunction,
+            fragmentFunction: MTLFunction,
+            sdrPipeline: MTLRenderPipelineState
+        ) {
+            self.registryID = device.registryID
+            self.device = device
+            self.queue = queue
+            self.vertexFunction = vertexFunction
+            self.fragmentFunction = fragmentFunction
+            self.sdrPipeline = sdrPipeline
+        }
+    }
+
+    private static var cachedPipeline: CompiledPipelineCache?
+
+    /// Device, shader library and SDR pipeline, resolved once and cached per
+    /// GPU. Any failure logs and returns nil so the caller falls back to the
+    /// CoreAnimation aurora border.
     ///
     /// Internal so the asynchronous `LumePlaybackController` can prepare exactly
     /// the same environment without going through the blocking render loop.
@@ -1386,44 +1425,59 @@ enum MetalBorderAura {
         options: ScreenEdgeGlowActuator.Options
     ) -> RenderEnvironment? {
         guard let device = MTLCreateSystemDefaultDevice(),
-              let queue = device.makeCommandQueue(),
               !NSScreen.screens.isEmpty else {
             PulseLog.warn("metal: no Metal device or display; falling back to aurora")
             return nil
         }
 
-        let library: MTLLibrary
-        do {
-            library = try device.makeLibrary(source: causticShaderSource, options: nil)
-        } catch {
-            PulseLog.warn("metal: shader compile failed (\(error.localizedDescription)); falling back to aurora")
-            return nil
+        let pipeline: CompiledPipelineCache
+        if let existing = cachedPipeline, existing.registryID == device.registryID {
+            pipeline = existing
+        } else {
+            guard let queue = device.makeCommandQueue() else {
+                PulseLog.warn("metal: could not create command queue; falling back to aurora")
+                return nil
+            }
+            let library: MTLLibrary
+            do {
+                library = try device.makeLibrary(source: causticShaderSource, options: nil)
+            } catch {
+                PulseLog.warn("metal: shader compile failed (\(error.localizedDescription)); falling back to aurora")
+                return nil
+            }
+            guard let vert = library.makeFunction(name: "causticVertex"),
+                  let frag = library.makeFunction(name: "causticFragment") else {
+                PulseLog.warn("metal: shader functions missing; falling back to aurora")
+                return nil
+            }
+            let sdrPipeline: MTLRenderPipelineState
+            do {
+                let desc = MTLRenderPipelineDescriptor()
+                desc.vertexFunction = vert
+                desc.fragmentFunction = frag
+                desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                sdrPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            } catch {
+                PulseLog.warn("metal: pipeline creation failed (\(error.localizedDescription)); falling back to aurora")
+                return nil
+            }
+            let built = CompiledPipelineCache(
+                device: device,
+                queue: queue,
+                vertexFunction: vert,
+                fragmentFunction: frag,
+                sdrPipeline: sdrPipeline
+            )
+            cachedPipeline = built
+            pipeline = built
         }
 
-        guard let vert = library.makeFunction(name: "causticVertex"),
-              let frag = library.makeFunction(name: "causticFragment") else {
-            PulseLog.warn("metal: shader functions missing; falling back to aurora")
-            return nil
-        }
-
-        let sdrPipeline: MTLRenderPipelineState
-        do {
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = vert
-            desc.fragmentFunction = frag
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            sdrPipeline = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            PulseLog.warn("metal: pipeline creation failed (\(error.localizedDescription)); falling back to aurora")
-            return nil
-        }
-
-        return RenderEnvironment(
-            device: device,
-            queue: queue,
-            vertexFunction: vert,
-            fragmentFunction: frag,
-            sdrPipeline: sdrPipeline,
+        let env = RenderEnvironment(
+            device: pipeline.device,
+            queue: pipeline.queue,
+            vertexFunction: pipeline.vertexFunction,
+            fragmentFunction: pipeline.fragmentFunction,
+            sdrPipeline: pipeline.sdrPipeline,
             sharingType: OverlayEtiquette.windowSharingType(),
             reduceMotion: OverlayEtiquette.liveReduceMotion(),
             lowPowerMode: OverlayEtiquette.liveLowPowerMode(),
@@ -1433,6 +1487,8 @@ enum MetalBorderAura {
             hapticsEnabled: TrackpadHaptics.isEnabled(configEnabled: options.hapticsEnabled),
             agent: options.agent
         )
+        env.edrPipeline = pipeline.edrPipeline
+        return env
     }
 
     /// Composes one overlay surface set for a cue.
@@ -1656,12 +1712,22 @@ enum MetalBorderAura {
 
     private static func ensureEDRPipeline(_ environment: RenderEnvironment, needsEDR: Bool) {
         guard environment.edrPipeline == nil, needsEDR else { return }
+        if let cached = cachedPipeline,
+           cached.registryID == environment.device.registryID,
+           let edr = cached.edrPipeline {
+            environment.edrPipeline = edr
+            return
+        }
         do {
             let desc = MTLRenderPipelineDescriptor()
             desc.vertexFunction = environment.vertexFunction
             desc.fragmentFunction = environment.fragmentFunction
             desc.colorAttachments[0].pixelFormat = .rgba16Float
-            environment.edrPipeline = try environment.device.makeRenderPipelineState(descriptor: desc)
+            let built = try environment.device.makeRenderPipelineState(descriptor: desc)
+            environment.edrPipeline = built
+            if let cached = cachedPipeline, cached.registryID == environment.device.registryID {
+                cached.edrPipeline = built
+            }
         } catch {
             PulseLog.warn("metal: EDR pipeline unavailable (\(error.localizedDescription)); staying SDR")
             environment.edrPipeline = nil
@@ -1709,8 +1775,10 @@ enum MetalBorderAura {
         metalLayer.frame = view.bounds
         metalLayer.drawableSize = profile.resolutionPx
 
-        view.wantsLayer = true
+        // AppKit layer-hosting contract: assign `layer` before `wantsLayer = true`
+        // so AppKit does not treat the view as layer-backed and override scale.
         view.layer = metalLayer
+        view.wantsLayer = true
         window.contentView = view
         window.orderFrontRegardless()
 
@@ -1973,12 +2041,14 @@ enum MetalBorderAura {
         // During the approval morph the shader takes over the choreography:
         // style 3 plus a live greenlight clock drives the emerald crest.
         let style: Int32 = greenlightTime >= 0 ? AuraMotionStyle.greenlight.rawValue : context.motionStyle.rawValue
-        // A dissolving window rides in on the sign of `edrHeadroom`: negative
-        // means "fade, and -value is the visibility". EDR lift is parked while a
-        // window is fading, which keeps the 192-byte layout untouched.
+        // A dissolving window rides in on the sign of `edrHeadroom` so the
+        // 192-byte layout stays untouched:
+        //   SDR fade -> -visibility in [-1, 0)
+        //   EDR fade -> -(1 + visibility) < -1, preserving linear sRGB->linear output
         let edrHeadroom: Float
         if WindowTracker.isWindowItem(item), item.visibility < 0.999 {
-            edrHeadroom = -max(item.visibility, 0.001)
+            let v = max(item.visibility, 0.001)
+            edrHeadroom = (item.edrHeadroom > 1.0) ? -(1.0 + v) : -v
         } else {
             edrHeadroom = item.edrHeadroom
         }
