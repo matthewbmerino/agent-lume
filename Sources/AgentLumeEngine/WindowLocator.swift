@@ -446,40 +446,72 @@ public enum WindowLocator {
     ///      not in the on-screen list.
     ///   3. `frontmostQualifyingWindow`, when that app has no qualifying window
     ///      at all.
+    /// Normalizes a bundle identifier reported by a child helper process (for
+    /// example `com.google.antigravity.helper` or `...helper.renderer`) back to
+    /// its host app's bundle identifier, while also preserving the raw value so
+    /// exact matches still win first.
+    public static func normalizedBundleCandidates(
+        bundleIdentifier: String?,
+        termProgram: String? = nil
+    ) -> [String] {
+        var candidates: [String] = []
+        func append(_ value: String?) {
+            guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !candidates.contains(trimmed) else { return }
+            candidates.append(trimmed)
+        }
+        if let raw = bundleIdentifier?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            append(raw)
+            // Electron / Chromium helper apps append `.helper` or `.helper.<role>`
+            // (case-insensitively) to the host bundle identifier.
+            let parts = raw.split(separator: ".")
+            if let helperIndex = parts.firstIndex(where: { $0.lowercased() == "helper" }), helperIndex >= 2 {
+                append(parts[..<helperIndex].joined(separator: "."))
+            }
+        }
+        append(self.bundleIdentifier(forTermProgram: termProgram))
+        return candidates
+    }
+
     public static func resolveWindow(
         bundleIdentifier: String?,
         termProgram: String? = nil,
         excludingPID: pid_t = getpid(),
         windows: [WindowCandidate]? = nil,
         primaryScreenHeight: CGFloat? = nil,
+        fallbackToFrontmost: Bool = true,
         runningPIDsForBundle: (String) -> [pid_t] = WindowLocator.defaultRunningPIDs(forBundleIdentifier:)
     ) -> TrackedWindow? {
-        let candidateBundle = [bundleIdentifier, self.bundleIdentifier(forTermProgram: termProgram)]
-            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first { !$0.isEmpty }
+        let candidateBundles = normalizedBundleCandidates(
+            bundleIdentifier: bundleIdentifier,
+            termProgram: termProgram
+        )
 
         let all = windows ?? liveWindowCandidates()
         guard let height = primaryScreenHeight ?? livePrimaryScreenHeight(), height > 1 else { return nil }
 
-        if let candidateBundle {
+        for candidateBundle in candidateBundles {
             let pids = Set(runningPIDsForBundle(candidateBundle)).subtracting([excludingPID])
-            if !pids.isEmpty {
-                let qualifies: (WindowCandidate) -> Bool = {
-                    $0.isQualifying && $0.windowID != kCGNullWindowID && pids.contains($0.pid)
-                }
-                if let match = all.first(where: { $0.isOnScreen && qualifies($0) }) {
-                    return tracked(match, primaryScreenHeight: height)
-                }
-                // No on-screen window of the agent's own app. Look at every
-                // window, including other Spaces and minimized ones, before
-                // settling for whatever happens to be in front here.
-                let everything = windows ?? liveWindowCandidates(includingOffscreen: true)
-                if let match = everything.first(where: qualifies) {
-                    return tracked(match, primaryScreenHeight: height)
-                }
+            guard !pids.isEmpty else { continue }
+            let qualifies: (WindowCandidate) -> Bool = {
+                $0.isQualifying && $0.windowID != kCGNullWindowID && pids.contains($0.pid)
+            }
+            if let match = all.first(where: { $0.isOnScreen && qualifies($0) }) {
+                return tracked(match, primaryScreenHeight: height)
+            }
+            // No on-screen window of the agent's own app. Look at every
+            // window, including other Spaces and minimized ones, before
+            // settling for whatever happens to be in front here. Pick the
+            // largest qualifying window so hidden Electron 500x500 utility
+            // windows never beat the real main window on another Space.
+            let everything = windows ?? liveWindowCandidates(includingOffscreen: true)
+            if let match = everything.filter(qualifies).max(by: { area($0) < area($1) }) {
+                return tracked(match, primaryScreenHeight: height)
             }
         }
 
+        guard fallbackToFrontmost else { return nil }
         return frontmostQualifyingWindow(
             excludingPID: excludingPID,
             windows: all,
@@ -508,7 +540,8 @@ public enum WindowLocator {
     }
 
     /// True when `point` (AppKit bottom-left coordinates) falls inside any
-    /// qualifying on-screen window owned by `ownerPID`.
+    /// opaque on-screen window owned by `ownerPID` (including sheets, popovers,
+    /// and dialogs owned by a frontmost Electron or native app).
     ///
     /// Used by Pointer Ribbon click/scroll dismissal so multi-window apps
     /// (e.g. two editor or terminal windows across monitors) dissolve when the
@@ -529,7 +562,9 @@ public enum WindowLocator {
         return all.contains { candidate in
             candidate.pid == ownerPID
                 && candidate.isOnScreen
-                && candidate.isQualifying
+                && candidate.alpha > minimumAlpha
+                && candidate.boundsCG.width >= 20
+                && candidate.boundsCG.height >= 20
                 && cgRectToAppKit(candidate.boundsCG, primaryScreenHeight: height).contains(point)
         }
     }

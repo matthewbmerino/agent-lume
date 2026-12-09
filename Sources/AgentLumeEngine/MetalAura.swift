@@ -1259,6 +1259,8 @@ enum MetalBorderAura {
         let lightMode: Bool
         /// Resolved Force Touch feedback for this aura.
         let hapticsEnabled: Bool
+        /// Agent label for window diagnostics (`kCGWindowName` / `PulseLog.debug`).
+        let agent: String
         /// Compiled only for EDR-capable hardware, and only when needed, so a
         /// display hot-plugged mid-`--hold` can pull it in. Reused on every rebuild.
         var edrPipeline: MTLRenderPipelineState?
@@ -1275,7 +1277,8 @@ enum MetalBorderAura {
             colorCount: Int32,
             motionStyle: AuraMotionStyle,
             lightMode: Bool,
-            hapticsEnabled: Bool
+            hapticsEnabled: Bool,
+            agent: String
         ) {
             self.device = device
             self.queue = queue
@@ -1289,6 +1292,7 @@ enum MetalBorderAura {
             self.motionStyle = motionStyle
             self.lightMode = lightMode
             self.hapticsEnabled = hapticsEnabled
+            self.agent = agent
         }
     }
 
@@ -1369,7 +1373,7 @@ enum MetalBorderAura {
         }
 
         drive(loop, maxFramesPerSecond: items.map { $0.maxFramesPerSecond }.max() ?? 60)
-        return true
+        return loop.presentedFrames > 0
     }
 
     /// Device, shader library and SDR pipeline, resolved once. Any failure logs and
@@ -1426,7 +1430,8 @@ enum MetalBorderAura {
             colorCount: Int32(min(palette.count, 8)),
             motionStyle: options.motionStyle,
             lightMode: OverlayEtiquette.liveLightMode(),
-            hapticsEnabled: TrackpadHaptics.isEnabled(configEnabled: options.hapticsEnabled)
+            hapticsEnabled: TrackpadHaptics.isEnabled(configEnabled: options.hapticsEnabled),
+            agent: options.agent
         )
     }
 
@@ -1451,7 +1456,10 @@ enum MetalBorderAura {
 
         if requested == [.window] {
             let windowItems = buildWindowSurface(environment, target: windowTarget)
-            if !windowItems.isEmpty { return windowItems }
+            if !windowItems.isEmpty {
+                logOverlayWindows(windowItems, agent: environment.agent)
+                return windowItems
+            }
             // No ancestor window to lock onto: the perimeter bezel is the same
             // graceful degradation the single-surface `.window` target uses.
             requested = [.bezel]
@@ -1459,7 +1467,7 @@ enum MetalBorderAura {
             items += buildWindowSurface(environment, target: windowTarget)
         }
         if requested.contains(.pointer) {
-            items += buildPointerSurface(environment, hold: hold)
+            items += buildPointerSurface(environment, hold: hold, display: display)
         }
 
         let profiles = selectedProfiles(display: display)
@@ -1480,7 +1488,18 @@ enum MetalBorderAura {
                 }
             }
         }
+        logOverlayWindows(items, agent: environment.agent)
         return items
+    }
+
+    private static func logOverlayWindows(_ items: [RenderItem], agent: String) {
+        guard PulseLog.verbose, !items.isEmpty else { return }
+        let summary = items.map { item in
+            let f = item.window.frame
+            let mode = MetalAuraLayout.mode(forNotchScale: item.notchScale)
+            return "\(mode)#\(item.window.windowNumber)@(\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.width))x\(Int(f.height)))"
+        }.joined(separator: ", ")
+        PulseLog.debug("overlay[\(agent)]: \(summary)")
     }
 
     /// Every drawable screen the display target selects, with its profile resolved
@@ -1509,6 +1528,7 @@ enum MetalBorderAura {
             }
             return makeRenderItem(
                 environment,
+                surface: .notch,
                 frame: layout.frame,
                 profile: layout.profile,
                 level: .statusBar,
@@ -1518,6 +1538,7 @@ enum MetalBorderAura {
         case .bezel:
             return makeRenderItem(
                 environment,
+                surface: .bezel,
                 frame: screen.frame,
                 profile: profile,
                 notchScale: 0,
@@ -1533,38 +1554,58 @@ enum MetalBorderAura {
     /// is zero AppKit-vs-Metal swapchain tear at 120 Hz, and the cursor glides
     /// smoothly across monitors without rebuilding; pixels outside the cursor's
     /// reach early-out in 3 instructions.
-    private static func buildPointerSurface(_ environment: RenderEnvironment, hold: Bool) -> [RenderItem] {
+    /// Builds one stationary full-screen Metal `.pointer` surface for `screen`.
+    /// Used both at cue start and when a `.cursor`-targeted hold migrates the
+    /// Pointer Ribbon cleanly onto another display as the cursor crosses over.
+    static func makePointerRenderItem(
+        _ environment: RenderEnvironment,
+        screen: NSScreen,
+        pointer: CGPoint = NSEvent.mouseLocation
+    ) -> RenderItem {
+        let profile = DisplayProfile.from(screen: screen)
+        ensureEDRPipeline(environment, needsEDR: profile.usesEDR)
+        let vector = PointerSurfaceLayout.shaderVector(
+            pointerPoint: pointer,
+            trailPoint: pointer,
+            windowFrame: screen.frame,
+            scale: profile.backingScaleFactor
+        )
+        // Seed the trail with the cursor's own calm pearl, so even a surface
+        // that is never re-tracked this frame draws one honest point (the
+        // tracker overwrites this on the first real frame).
+        var item = makeRenderItem(
+            environment,
+            surface: .pointer,
+            frame: screen.frame,
+            profile: profile,
+            level: .statusBar,
+            notchVector: vector,
+            notchScale: -Float(profile.backingScaleFactor),
+            cornerRadiusOverride: 0,
+            screenFrame: screen.frame
+        )
+        item.pointerTrail = PointerPathHistory(point: pointer).buildBuffer(screenFrame: screen.frame)
+        return item
+    }
+
+    private static func buildPointerSurface(_ environment: RenderEnvironment, hold: Bool, display: DisplayTarget = .all) -> [RenderItem] {
         _ = hold
         let pointer = NSEvent.mouseLocation
-        let screens = NSScreen.screens.filter { $0.frame.width > 1 && $0.frame.height > 1 }
+        let allScreens = NSScreen.screens.filter { $0.frame.width > 1 && $0.frame.height > 1 }
+        // A stationary cue only needs the display the pointer is actually on. Building
+        // a full-screen Metal surface for EVERY attached display to paint a 22 pt ring
+        // cost ~300 MB of IOSurfaces per cue and drove a 4608×2880 virtual display at
+        // 60 Hz for the duration — the display target is meant to mean something.
+        let screens = DisplayTarget.selectScreens(
+            from: allScreens,
+            target: display == .window ? .cursor : display
+        )
         guard !screens.isEmpty else {
             PulseLog.warn("metal: no screens for the pointer halo; falling back to aurora")
             return []
         }
-        let profiles = screens.map { (screen: $0, profile: DisplayProfile.from(screen: $0)) }
-        ensureEDRPipeline(environment, needsEDR: profiles.contains { $0.profile.usesEDR })
-        return profiles.map { entry in
-            let vector = PointerSurfaceLayout.shaderVector(
-                pointerPoint: pointer,
-                trailPoint: pointer,
-                windowFrame: entry.screen.frame,
-                scale: entry.profile.backingScaleFactor
-            )
-            // Seed the trail with the cursor's own calm pearl, so even a surface
-            // that is never re-tracked this frame draws one honest point (the
-            // tracker overwrites this on the first real frame).
-            var item = makeRenderItem(
-                environment,
-                frame: entry.screen.frame,
-                profile: entry.profile,
-                level: .statusBar,
-                notchVector: vector,
-                notchScale: -Float(entry.profile.backingScaleFactor),
-                cornerRadiusOverride: 0,
-                screenFrame: entry.screen.frame
-            )
-            item.pointerTrail = PointerPathHistory(point: pointer).buildBuffer(screenFrame: entry.screen.frame)
-            return item
+        return screens.map { screen in
+            makePointerRenderItem(environment, screen: screen, pointer: pointer)
         }
     }
 
@@ -1601,6 +1642,7 @@ enum MetalBorderAura {
             )
             return makeRenderItem(
                 environment,
+                surface: .window,
                 frame: entry.screen.frame,
                 profile: entry.profile,
                 level: .floating,
@@ -1631,6 +1673,7 @@ enum MetalBorderAura {
     /// screen aura, or the agent's window for a window-locked halo.
     private static func makeRenderItem(
         _ environment: RenderEnvironment,
+        surface: AuraSurface,
         frame: CGRect,
         profile: DisplayProfile,
         level: NSWindow.Level = .statusBar,
@@ -1642,7 +1685,13 @@ enum MetalBorderAura {
         let useEDR = profile.usesEDR && environment.edrPipeline != nil
         let pipeline = useEDR ? (environment.edrPipeline ?? environment.sdrPipeline) : environment.sdrPipeline
 
-        let window = makeOverlayWindow(frame: frame, sharingType: environment.sharingType, level: level)
+        let window = makeOverlayWindow(
+            frame: frame,
+            sharingType: environment.sharingType,
+            level: level,
+            surface: surface,
+            agent: environment.agent
+        )
         let view = NSView(frame: CGRect(origin: .zero, size: frame.size))
         let metalLayer = CAMetalLayer()
         metalLayer.device = environment.device
@@ -1886,7 +1935,9 @@ enum MetalBorderAura {
 
     /// Draws one surface's frame. `alpha` is the window-level dissolve (1 while
     /// playing), `mix` blends crimson to greenlight, and `greenlightTime` stays
-    /// negative until an approval morph starts.
+    /// negative until an approval morph starts. Returns `true` only when a
+    /// drawable was acquired and the command buffer was committed.
+    @discardableResult
     static func drawFrame(
         _ item: RenderItem,
         context: FrameContext,
@@ -1894,10 +1945,16 @@ enum MetalBorderAura {
         mix: Float = 0,
         alpha: CGFloat = 1,
         greenlightTime: Float = -1
-    ) {
-        item.window.alphaValue = alpha
+    ) -> Bool {
+        // Raise the window only once there is something to show. Setting alpha first
+        // meant a nil or stalled drawable still put a fully-opaque, empty window on
+        // screen — which is the CoreAnimation fence timeout seen at aura onset. A
+        // fade-out must always land, even when no drawable arrives.
         guard let drawable = item.layer.nextDrawable(),
-              let cmdBuf = context.queue.makeCommandBuffer() else { return }
+              let cmdBuf = context.queue.makeCommandBuffer() else {
+            if alpha == 0 { item.window.alphaValue = 0 }
+            return false
+        }
 
         let size = item.layer.drawableSize
         let pass = MTLRenderPassDescriptor()
@@ -1906,7 +1963,11 @@ enum MetalBorderAura {
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
 
-        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else { return }
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else {
+            if alpha == 0 { item.window.alphaValue = 0 }
+            return false
+        }
+        item.window.alphaValue = alpha
 
         let colors = context.palette(mix)
         // During the approval morph the shader takes over the choreography:
@@ -1948,6 +2009,7 @@ enum MetalBorderAura {
 
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        return true
     }
 
     // MARK: - Frame pacing
@@ -1991,6 +2053,8 @@ enum MetalBorderAura {
         /// first learns it was approved.
         private var greenlightHapticFired = false
         private(set) var isFinished = false
+        /// Number of frames whose drawable was acquired and command buffer committed.
+        private(set) var presentedFrames = 0
         /// Set by the main-thread screen-parameters observer, consumed by the ticks.
         private var needsRebuild = false
 
@@ -1999,9 +2063,10 @@ enum MetalBorderAura {
         private var linkTargets: [NSObject] = []
         /// Invalidates every display link on teardown (macOS 14+).
         private var teardownLinks: (() -> Void)?
-        /// Timestamp of the last frame any surface rendered; drives the watchdog's
-        /// stall detection so it never duplicates live display-link work.
-        private var lastFrameTime: CFTimeInterval = 0
+        /// Timestamp of the last display-link frame per surface index; drives
+        /// per-surface stall detection so a healthy panel never hides a dead link
+        /// and live links are never double-driven during a dissolve.
+        private var lastFrameTimes: [CFTimeInterval]
         /// Smoothed trailing cursor position (global AppKit pt) for the liquid wake.
         private let pointerTracker = PointerTracker()
 
@@ -2039,6 +2104,7 @@ enum MetalBorderAura {
             self.rebuildItems = rebuildItems
             self.trackPointer = trackPointer
             self.windowTracker = windowTracker
+            self.lastFrameTimes = Array(repeating: 0, count: items.count)
         }
 
         deinit {
@@ -2126,7 +2192,7 @@ enum MetalBorderAura {
             }
             // Force the watchdog to re-arm: with no surfaces there are no
             // display-link frames to prove the loop is alive.
-            lastFrameTime = 0
+            lastFrameTimes = Array(repeating: 0, count: items.count)
         }
 
         /// Samples the cursor once per frame, advances the smoothed liquid wake,
@@ -2145,9 +2211,10 @@ enum MetalBorderAura {
             windowTracker?.update(items: &items, now: now)
         }
 
-        /// Safety net: always enforces the hard deadline, and only renders when the
-        /// display links have gone quiet (asleep/disconnected panel, or no link at
-        /// all). A healthy display never sees duplicated frames from this path.
+        /// Safety net: always enforces the hard deadline, and only renders surfaces
+        /// whose display link has gone quiet (asleep/disconnected panel, or no link
+        /// at all). A healthy display never sees duplicated frames from this path,
+        /// even during a dissolve.
         @discardableResult
         func watchdogTick(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
             rebuildIfNeeded()
@@ -2156,13 +2223,21 @@ enum MetalBorderAura {
                 isFinished = true
                 return true
             }
-            if lastFrameTime > 0, now - lastFrameTime < 0.2, fadeStart == nil {
-                // Display links are delivering frames; they own cancellation too.
-                // While a fade is in flight the watchdog keeps ticking at 50 ms, so
-                // a stalled link can never collapse the 140 ms dissolve into one frame.
+            if items.isEmpty {
+                if phase(at: now).done { isFinished = true }
+                return isFinished
+            }
+            let staleLimit: CFTimeInterval = (fadeStart == nil) ? 0.2 : 0.08
+            let stalled = items.indices.filter { index in
+                let last = index < lastFrameTimes.count ? lastFrameTimes[index] : 0
+                return last == 0 || (now - last) >= staleLimit
+            }
+            guard !stalled.isEmpty else {
+                // Every surface's display link is delivering frames; they own
+                // cancellation and dissolve too.
                 return false
             }
-            return tickAll(now: now)
+            return tickSurfaces(stalled, now: now)
         }
 
         @discardableResult
@@ -2171,7 +2246,9 @@ enum MetalBorderAura {
             updateWindowTracking(now: now)
             rebuildIfNeeded()
             guard !isFinished else { return true }
-            lastFrameTime = now
+            if lastFrameTimes.indices.contains(surfaceIndex) {
+                lastFrameTimes[surfaceIndex] = now
+            }
             let phase = phase(at: now)
             fireGreenlightHapticIfNeeded(phase)
             if items.indices.contains(surfaceIndex) {
@@ -2183,15 +2260,19 @@ enum MetalBorderAura {
 
         @discardableResult
         func tickAll(now: CFTimeInterval = CACurrentMediaTime()) -> Bool {
+            tickSurfaces(Array(items.indices), now: now)
+        }
+
+        @discardableResult
+        private func tickSurfaces(_ indices: [Int], now: CFTimeInterval) -> Bool {
             updatePointerTracking(now: now)
             updateWindowTracking(now: now)
             rebuildIfNeeded()
             guard !isFinished else { return true }
-            lastFrameTime = now
             let phase = phase(at: now)
             fireGreenlightHapticIfNeeded(phase)
-            for item in items {
-                draw(item, now: now, mix: phase.mix, alpha: phase.alpha, greenlightTime: phase.greenlightTime)
+            for index in indices where items.indices.contains(index) {
+                draw(items[index], now: now, mix: phase.mix, alpha: phase.alpha, greenlightTime: phase.greenlightTime)
             }
             if phase.done { isFinished = true }
             return isFinished
@@ -2290,14 +2371,16 @@ enum MetalBorderAura {
             alpha: CGFloat,
             greenlightTime: Float
         ) {
-            MetalBorderAura.drawFrame(
+            if MetalBorderAura.drawFrame(
                 item,
                 context: frameContext,
                 now: now,
                 mix: mix,
                 alpha: alpha,
                 greenlightTime: greenlightTime
-            )
+            ) {
+                presentedFrames += 1
+            }
         }
     }
 
@@ -2334,7 +2417,9 @@ enum MetalBorderAura {
     private static func makeOverlayWindow(
         frame: CGRect,
         sharingType: NSWindow.SharingType,
-        level: NSWindow.Level
+        level: NSWindow.Level,
+        surface: AuraSurface,
+        agent: String
     ) -> NSWindow {
         let window = NSWindow(
             contentRect: frame,
@@ -2342,6 +2427,10 @@ enum MetalBorderAura {
             backing: .buffered,
             defer: false
         )
+        let cleanAgent = agent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = "agent-lume:\(surface.rawValue):\(cleanAgent.isEmpty ? "default" : cleanAgent)"
+        window.title = tag
+        window.identifier = NSUserInterfaceItemIdentifier(tag)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false

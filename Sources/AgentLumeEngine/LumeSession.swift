@@ -57,7 +57,8 @@ public final class LumePlaybackController {
         dismissOnWindowFocus: Bool = false,
         dismissOnInteraction: Bool = false,
         maxHoldSeconds: TimeInterval = 120,
-        onComplete: (() -> Void)? = nil
+        onComplete: (() -> Void)? = nil,
+        onUnavailable: (() -> Void)? = nil
     ) -> Bool {
         supersedeActive()
 
@@ -76,8 +77,13 @@ public final class LumePlaybackController {
                explicitID != kCGNullWindowID,
                let direct = WindowLocator.trackedWindow(for: explicitID) {
                 windowTarget = direct
-            } else {
+            } else if options.resolvedSurfaces.contains(.window) {
                 windowTarget = MetalBorderAura.resolveTrackedWindow(options)
+            } else {
+                // Pointer-only / focus-only hold with no explicit window resolved:
+                // stay untargeted (nil) so any real click/key/scroll dismisses cleanly
+                // rather than hijacking an unrelated frontmost browser as the target.
+                windowTarget = nil
             }
         } else {
             windowTarget = nil
@@ -129,6 +135,7 @@ public final class LumePlaybackController {
         guard let session = PlaybackSession(
             options: effective,
             onComplete: onComplete,
+            onUnavailable: onUnavailable,
             focusTarget: focusTarget,
             startedAlreadyFocused: startedAlreadyFocused,
             dismissOnInteraction: dismissOnInteraction,
@@ -136,12 +143,14 @@ public final class LumePlaybackController {
         ) else {
             return false
         }
+        guard session.start() else {
+            return false
+        }
         session.onEnd = { [weak self, weak session] in
             guard let self, let session else { return }
             self.forget(session)
         }
         active = session
-        session.start()
         return true
     }
 
@@ -166,6 +175,9 @@ public final class LumePlaybackController {
     /// `pausedAt` starts a clock whose elapsed time is subtracted again on wake.
     /// A timed (non-hold) cue has nothing worth resuming, so it stops at once.
     public func pauseForSleep() {
+        for session in dissolving {
+            session.finishNow()
+        }
         guard let session = active else { return }
         if session.isHold {
             session.pauseForSleep()
@@ -292,6 +304,13 @@ public enum FocusDismissPolicy {
         return !hasFocusTarget || insideTargetFrame
     }
 
+    /// Minimum age after a mouse click before a still-focused target app is
+    /// accepted as proof that the click landed inside the target app (even on a
+    /// menu bar, Electron popover, sheet, or mid-Space-transition window). A
+    /// click on another app on another monitor switches `frontmostApplication`
+    /// within ~10-30 ms, well before 80 ms.
+    public static let settledClickConfirmationSeconds: TimeInterval = 0.08
+
     /// True when a zero-TCC HID idle-time query (`CGEventSource.secondsSinceLastEventType`)
     /// proves a real click, key press, or scroll happened strictly after the
     /// grace window while the human was interacting with the target app.
@@ -310,6 +329,27 @@ public enum FocusDismissPolicy {
             return false
         }
         return !hasFocusTarget || isTargetFocused
+    }
+
+    /// True when a post-grace mouse click happened while the target app remained
+    /// frontmost: either the cursor is inside one of the target app's windows
+    /// right now, or the click has settled for >= `settledClickConfirmationSeconds`
+    /// without macOS switching focus to another app.
+    public static func hidClickDissolves(
+        elapsed: TimeInterval,
+        secondsSinceClick: TimeInterval,
+        hasFocusTarget: Bool,
+        isTargetFocused: Bool,
+        cursorInsideTargetApp: Bool
+    ) -> Bool {
+        let confirmedInTarget = isTargetFocused
+            && (cursorInsideTargetApp || secondsSinceClick >= settledClickConfirmationSeconds)
+        return hidInteractionDissolves(
+            elapsed: elapsed,
+            secondsSinceInteraction: secondsSinceClick,
+            hasFocusTarget: hasFocusTarget,
+            isTargetFocused: confirmedInTarget
+        )
     }
 
     /// Shifts a clock forward by the time spent asleep. Non-finite inputs and
@@ -374,6 +414,9 @@ final class PlaybackSession {
     private var startTime: CFTimeInterval
     private let duration: CFTimeInterval
     private let onComplete: (() -> Void)?
+    /// Called once when a cue ends without ever presenting a frame, so the host
+    /// can record `.unavailable` instead of claiming a glow that never showed.
+    private let onUnavailable: (() -> Void)?
     /// The window a `hold` cue is watching, or nil for a plain cue.
     private let focusTarget: WindowLocator.TrackedWindow?
     /// Pointer Ribbon path: dismiss on a real click, never on starting focus.
@@ -402,6 +445,7 @@ final class PlaybackSession {
     private var timer: Timer?
     private var fadeStart: CFTimeInterval?
     private var finished = false
+    private(set) var presentedFrames = 0
 
     /// True for a hold, which is the only cue that may be paused for sleep.
     var isHold: Bool { options.hold }
@@ -412,6 +456,7 @@ final class PlaybackSession {
     init?(
         options: ScreenEdgeGlowActuator.Options,
         onComplete: (() -> Void)?,
+        onUnavailable: (() -> Void)? = nil,
         focusTarget: WindowLocator.TrackedWindow? = nil,
         startedAlreadyFocused: Bool = false,
         dismissOnInteraction: Bool = false,
@@ -448,6 +493,7 @@ final class PlaybackSession {
         self.startTime = start
         self.duration = playback
         self.onComplete = onComplete
+        self.onUnavailable = onUnavailable
         self.tracksPointer = options.resolvedSurfaces.contains(.pointer) && options.display != .window
         if let windowTarget, windowTarget.isTrackable {
             self.windowTracker = MetalBorderAura.WindowTracker(windowID: windowTarget.windowID)
@@ -499,18 +545,64 @@ final class PlaybackSession {
         MetalBorderAura.closeWindows(items)
     }
 
-    /// Starts the main-run-loop clock at the fastest attached display's cadence,
-    /// so a 120 Hz panel gets 120 Hz frames and a 60 Hz panel does not spin.
-    func start() {
+    /// Presents the first frame synchronously and starts the main-run-loop clock
+    /// at the fastest attached display's cadence.
+    ///
+    /// A freshly created `CAMetalLayer` can vend no drawable on its very first
+    /// turn — the layer is not attached to a display yet — so a single miss is
+    /// NOT proof that this display cannot paint. The cue starts optimistically and
+    /// `tick` decides "unavailable" only after a grace window in which zero frames
+    /// presented; aborting on the first miss turned a transient hiccup into a dead
+    /// cue, which is exactly what 1.0.3 retried through.
+    @discardableResult
+    func start() -> Bool {
         restartTimer()
-        render(alpha: 1, now: startTime)
+        _ = render(alpha: 1, now: startTime)
+        return true
+    }
+
+    /// How long a cue may run with zero presented frames before it is declared
+    /// unavailable. Long enough to cover the first display attachment on a cold
+    /// layer, short enough that a genuinely dead pipeline is still reported.
+    static let firstFrameGrace: CFTimeInterval = 0.6
+
+    /// Ends a cue that never presented a single frame, and tells the owner so the
+    /// menu bar can record `.unavailable` instead of a delivered glow.
+    private func unavailableBeforeFirstFrame() {
+        guard !finished else { return }
+        abortBeforeStart()
+        onUnavailable?()
     }
 
     /// Begins the preemption dissolve. Idempotent, so a double swap cannot stack
-    /// two fades on one cue.
+    /// two fades on one cue. When no live clock exists (for instance, a hold
+    /// paused for sleep), finishes synchronously instead of waiting for a tick
+    /// that will never arrive.
     func dissolve() {
         guard !finished, fadeStart == nil else { return }
+        guard let timer, timer.isValid, pausedAt == nil else {
+            finishNow()
+            return
+        }
         fadeStart = CACurrentMediaTime()
+    }
+
+    /// Tears down surfaces when `start()` could not present any frame, without
+    /// firing `onComplete` since the cue never started.
+    private func abortBeforeStart() {
+        guard !finished else { return }
+        finished = true
+        timer?.invalidate()
+        timer = nil
+        removeFocusObserver()
+        removeClickMonitors()
+        removeScreenObserver()
+        pausedAt = nil
+        MetalBorderAura.closeWindows(items)
+        items = []
+        // Without this the controller keeps the dead session in `active` (isPlaying
+        // lies) and the environment leaks — one per failed cue, forever.
+        onEnd?()
     }
 
     /// Tears the surfaces down now, firing the completion exactly once.
@@ -535,6 +627,10 @@ final class PlaybackSession {
     /// hold. `pausedAt` is the reference point `resumeAfterWake()` subtracts.
     func pauseForSleep() {
         guard !finished, options.hold, pausedAt == nil else { return }
+        if fadeStart != nil {
+            finishNow()
+            return
+        }
         pausedAt = CACurrentMediaTime()
         timer?.invalidate()
         timer = nil
@@ -632,17 +728,30 @@ final class PlaybackSession {
                 dissolve()
                 return
             }
-            // Clicks and scrolls additionally verify the cursor is over a window
-            // of the target app so a click on an external-monitor browser right
-            // before macOS switches focus never falsely clears the ribbon.
-            let pointerAge = min(clickAge, scrollAge)
+            // Clicks: dissolve immediately when cursor is inside any on-screen
+            // window of the target app, OR once the click has settled >= 80 ms
+            // while the target app is still frontmost (handles Electron popovers,
+            // sheets, titlebars, menu bar, and Space-transition frames without
+            // falsely firing when clicking an external-monitor browser).
             let insideApp = focused && WindowLocator.containsPointInAppWindow(
                 NSEvent.mouseLocation,
                 ownerPID: focusTarget.pid
             )
+            if FocusDismissPolicy.hidClickDissolves(
+                elapsed: elapsed,
+                secondsSinceClick: clickAge,
+                hasFocusTarget: true,
+                isTargetFocused: focused,
+                cursorInsideTargetApp: insideApp
+            ) {
+                dissolve()
+                return
+            }
+            // Scrolls can target an unfocused window on another monitor, so
+            // require the cursor to be over the focused target app's window.
             if FocusDismissPolicy.hidInteractionDissolves(
                 elapsed: elapsed,
-                secondsSinceInteraction: pointerAge,
+                secondsSinceInteraction: scrollAge,
                 hasFocusTarget: true,
                 isTargetFocused: insideApp
             ) {
@@ -665,11 +774,11 @@ final class PlaybackSession {
 
     // MARK: Mouse dismiss
 
-    /// Permission-free click watching: global mouse-down events need no
-    /// Accessibility or Input Monitoring grant, and the local monitor catches
-    /// clicks inside this process (the agent window itself).
+    /// Permission-free click and scroll watching: global mouse-down and scroll
+    /// wheel events need no Accessibility or Input Monitoring grant, and the
+    /// local monitor catches interactions inside this process.
     private func installClickMonitors() {
-        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel]
         globalClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] _ in
             self?.handleMouseClick()
         }
@@ -744,19 +853,62 @@ final class PlaybackSession {
             windowTarget: windowTarget
         )
         guard !rebuilt.isEmpty else { return }
-        MetalBorderAura.closeWindows(items)
+        let previous = items
         items = rebuilt
         if pausedAt != nil {
             for item in items {
                 item.window.alphaValue = 0
             }
+            MetalBorderAura.closeWindows(previous)
             return
         }
-        // A newly attached panel may have a different cadence ceiling.
+        // Paint the replacement surfaces before closing the previous ones so a
+        // display-parameter notification never blinks the glow out for a beat.
         restartTimer()
         if fadeStart == nil {
             render(alpha: 1, now: now)
         }
+        MetalBorderAura.closeWindows(previous)
+    }
+
+    /// When a `.cursor` / `.window` display-targeted Pointer Ribbon crosses onto
+    /// a display that does not yet have a `.pointer` Metal surface, migrate only
+    /// the `.pointer` item to the new screen without disturbing bezel/notch
+    /// windows or allocating idle full-screen IOSurfaces on unused displays.
+    private func migratePointerDisplayIfNeeded(now: CFTimeInterval) {
+        guard tracksPointer,
+              options.display == .cursor || options.display == .window else { return }
+        let pointer = NSEvent.mouseLocation
+        let pointerIndices = items.indices.filter {
+            MetalAuraLayout.mode(forNotchScale: items[$0].notchScale) == .pointer
+        }
+        guard !pointerIndices.isEmpty else { return }
+        if pointerIndices.contains(where: {
+            PointerSurfaceLayout.screenContains(pointer, screenFrame: items[$0].screenFrame)
+        }) {
+            return
+        }
+        let screens = NSScreen.screens.filter { $0.frame.width > 1 && $0.frame.height > 1 }
+        guard let targetScreen = screens.first(where: {
+            PointerSurfaceLayout.screenContains(pointer, screenFrame: $0.frame)
+        }) else { return }
+
+        var replacement = MetalBorderAura.makePointerRenderItem(
+            environment,
+            screen: targetScreen,
+            pointer: pointer
+        )
+        var oldItems: [MetalBorderAura.RenderItem] = []
+        for index in pointerIndices.reversed() {
+            oldItems.append(items.remove(at: index))
+        }
+        items.append(replacement)
+        tracker.update(items: &items, now: now, reduceMotion: context.reduceMotion)
+        if let migrated = items.last {
+            replacement = migrated
+            _ = MetalBorderAura.drawFrame(replacement, context: context, now: now, alpha: 1)
+        }
+        MetalBorderAura.closeWindows(oldItems)
     }
 
     // MARK: Frames
@@ -778,6 +930,9 @@ final class PlaybackSession {
 
     private func tick(now: CFTimeInterval = CACurrentMediaTime()) {
         guard !finished else { return }
+        // A dissolving cue is already ending; it must never also be judged
+        // "never painted", or a superseded cue's verdict would land on top of the
+        // cue that replaced it.
         if let fadeStart {
             let progress = (now - fadeStart) / PlaybackSession.dissolveDuration
             if progress >= 1 {
@@ -786,6 +941,13 @@ final class PlaybackSession {
             }
             let alpha = CGFloat(1.0 - MetalBorderAura.smoothstep(0.0, 1.0, progress))
             render(alpha: alpha, now: now)
+            return
+        }
+        // A cold CAMetalLayer can miss its first drawable or two. Declaring the
+        // display dead on that single miss killed cues that would have painted on
+        // the next turn, so the verdict waits for the grace window.
+        if presentedFrames == 0, (now - startTime) >= PlaybackSession.firstFrameGrace {
+            unavailableBeforeFirstFrame()
             return
         }
         // Every holding cue respects its safety ceiling — even when no window
@@ -818,16 +980,25 @@ final class PlaybackSession {
         render(alpha: 1, now: now)
     }
 
-    private func render(alpha: CGFloat, now: CFTimeInterval) {
+    @discardableResult
+    private func render(alpha: CGFloat, now: CFTimeInterval) -> Int {
         // Read Reduce Motion live, not the cached startup value: toggling it
         // mid-hold must calm a moving ribbon on the very next frame.
         context.reduceMotion = OverlayEtiquette.liveReduceMotion()
         if tracksPointer {
+            if fadeStart == nil {
+                migratePointerDisplayIfNeeded(now: now)
+            }
             tracker.update(items: &items, now: now, reduceMotion: context.reduceMotion)
         }
         windowTracker?.update(items: &items, now: now)
+        var presented = 0
         for item in items {
-            MetalBorderAura.drawFrame(item, context: context, now: now, alpha: alpha)
+            if MetalBorderAura.drawFrame(item, context: context, now: now, alpha: alpha) {
+                presented += 1
+            }
         }
+        presentedFrames += presented
+        return presented
     }
 }

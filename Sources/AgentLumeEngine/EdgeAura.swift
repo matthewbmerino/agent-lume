@@ -310,6 +310,7 @@ public final class ScreenEdgeGlowActuator {
         let motionStyle: AuraMotionStyle
         let lightMode: Bool
         let opacityScale: CGFloat
+        let agent: String
     }
 
     /// CoreAnimation fallback: three swirling conic gradient ribbons wrapped around
@@ -362,7 +363,8 @@ public final class ScreenEdgeGlowActuator {
             frame: windowFrame,
             scale: max(1.0, screen.backingScaleFactor),
             radius: 12,
-            spec: spec
+            spec: spec,
+            surface: .window
            ) {
             windows.append(window)
         }
@@ -385,6 +387,13 @@ public final class ScreenEdgeGlowActuator {
                     continue
                 }
             }
+        }
+        if PulseLog.verbose, !windows.isEmpty {
+            let summary = windows.map { window in
+                let f = window.frame
+                return "\(window.title)#\(window.windowNumber)@(\(Int(f.origin.x)),\(Int(f.origin.y)),\(Int(f.width))x\(Int(f.height)))"
+            }.joined(separator: ", ")
+            PulseLog.debug("overlay-fallback[\(spec.agent)]: \(summary)")
         }
         return windows
     }
@@ -430,7 +439,8 @@ public final class ScreenEdgeGlowActuator {
             sharingType: OverlayEtiquette.windowSharingType(),
             motionStyle: options.motionStyle,
             lightMode: lightMode,
-            opacityScale: ScreenEdgeGlowActuator.lightModeOpacityScale(lightMode: lightMode)
+            opacityScale: ScreenEdgeGlowActuator.lightModeOpacityScale(lightMode: lightMode),
+            agent: options.agent
         )
     }
 
@@ -449,10 +459,16 @@ public final class ScreenEdgeGlowActuator {
 
     /// One bezel window at `frame`. `radius` is in points, so a window halo gets
     /// the same soft 12 pt glass rounding the Metal path uses.
-    private func makeAuroraWindow(frame: CGRect, scale: CGFloat, radius: CGFloat, spec: AuroraSpec) -> NSWindow? {
+    private func makeAuroraWindow(
+        frame: CGRect,
+        scale: CGFloat,
+        radius: CGFloat,
+        spec: AuroraSpec,
+        surface: AuraSurface = .bezel
+    ) -> NSWindow? {
         guard frame.width > 1, frame.height > 1 else { return nil }
 
-        let window = makeOverlayWindow(frame: frame, spec: spec)
+        let window = makeOverlayWindow(frame: frame, spec: spec, surface: surface)
 
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
         content.wantsLayer = true
@@ -483,13 +499,17 @@ public final class ScreenEdgeGlowActuator {
 
     /// Shared click-through overlay window configuration for both the full-screen
     /// aurora and the tight notch halo.
-    private func makeOverlayWindow(frame: CGRect, spec: AuroraSpec) -> NSWindow {
+    private func makeOverlayWindow(frame: CGRect, spec: AuroraSpec, surface: AuraSurface) -> NSWindow {
         let window = NSWindow(
             contentRect: frame,
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
         )
+        let cleanAgent = spec.agent.trimmingCharacters(in: .whitespacesAndNewlines)
+        let tag = "agent-lume:\(surface.rawValue):\(cleanAgent.isEmpty ? "default" : cleanAgent)"
+        window.title = tag
+        window.identifier = NSUserInterfaceItemIdentifier(tag)
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
@@ -523,7 +543,7 @@ public final class ScreenEdgeGlowActuator {
         guard frame.width > 1, frame.height > 1 else { return nil }
         let scale = max(1.0, layout.profile.backingScaleFactor)
 
-        let window = makeOverlayWindow(frame: frame, spec: spec)
+        let window = makeOverlayWindow(frame: frame, spec: spec, surface: .notch)
 
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
         content.wantsLayer = true
@@ -646,7 +666,7 @@ public final class ScreenEdgeGlowActuator {
         guard frame.width > 1, frame.height > 1 else { return nil }
         let scale = max(1.0, layout.profile.backingScaleFactor)
 
-        let window = makeOverlayWindow(frame: frame, spec: spec)
+        let window = makeOverlayWindow(frame: frame, spec: spec, surface: .pointer)
 
         let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
         content.wantsLayer = true

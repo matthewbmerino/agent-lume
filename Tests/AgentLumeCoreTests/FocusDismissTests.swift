@@ -815,6 +815,138 @@ extension TestSpec {
                 "point outside pid 600's windows does not match"
             )
         },
+
+        // MARK: - v1.0.6 Electron / Antigravity & settled-click regression cases
+
+        TestCase("electronHelperBundleAndLargestOffscreenWindow") { t in
+            // Electron helper subprocess bundle IDs strip back to their host app.
+            t.equal(
+                WindowLocator.normalizedBundleCandidates(bundleIdentifier: "com.google.antigravity.helper"),
+                ["com.google.antigravity.helper", "com.google.antigravity"],
+                "lowercase .helper suffix strips back to the host app bundle"
+            )
+            t.equal(
+                WindowLocator.normalizedBundleCandidates(bundleIdentifier: "com.google.antigravity.Helper.Renderer"),
+                ["com.google.antigravity.Helper.Renderer", "com.google.antigravity"],
+                "capitalized .Helper.Renderer suffix strips back to the host app bundle"
+            )
+
+            // Hidden 500x500 Electron utility window listed BEFORE the real
+            // 1512x949 main window on another Space: largest window must win.
+            let offscreenElectron = [
+                candidate(pid: 603, id: 43, width: 1_512, height: 949, isOnScreen: true),
+                candidate(pid: 519, id: 23159, width: 500, height: 500, isOnScreen: false),
+                candidate(pid: 519, id: 23158, width: 1_512, height: 949, isOnScreen: false),
+            ]
+            let pids: (String) -> [pid_t] = { $0 == "com.google.antigravity" ? [519] : [] }
+            let resolved = WindowLocator.resolveWindow(
+                bundleIdentifier: "com.google.antigravity.helper",
+                excludingPID: 900,
+                windows: offscreenElectron,
+                primaryScreenHeight: 982,
+                fallbackToFrontmost: false,
+                runningPIDsForBundle: pids
+            )
+            t.equal(resolved?.windowID, 23158, "largest offscreen Electron window beats hidden 500x500 utility window")
+            t.equal(resolved?.pid, 519, "helper bundle resolves to host app pid")
+
+            // When fallbackToFrontmost is false and the hinted app has no
+            // qualifying window, never hijack an unrelated frontmost window.
+            let noHostWindows = [
+                candidate(pid: 603, id: 43, width: 1_512, height: 949, isOnScreen: true),
+            ]
+            t.isNil(
+                WindowLocator.resolveWindow(
+                    bundleIdentifier: "com.google.antigravity",
+                    excludingPID: 900,
+                    windows: noHostWindows,
+                    primaryScreenHeight: 982,
+                    fallbackToFrontmost: false,
+                    runningPIDsForBundle: pids
+                ),
+                "fallbackToFrontmost: false never locks onto an unrelated frontmost app"
+            )
+        },
+
+        TestCase("settledClickAndElectronPopoverDismiss") { t in
+            // Electron sheet / popover on a non-zero layer still counts for
+            // ownerPID when checking whether the click landed in that app.
+            let withPopover = [
+                WindowCandidate(
+                    pid: 519,
+                    layer: 8,
+                    boundsCG: CGRect(x: 400, y: 200, width: 320, height: 180),
+                    windowID: 901,
+                    isOnScreen: true
+                ),
+            ]
+            t.expect(
+                WindowLocator.containsPointInAppWindow(
+                    CGPoint(x: 500, y: 700),
+                    ownerPID: 519,
+                    windows: withPopover,
+                    primaryScreenHeight: 982
+                ),
+                "clicking a popover or sheet owned by the frontmost target app counts"
+            )
+            t.expect(
+                !WindowLocator.containsPointInAppWindow(
+                    CGPoint(x: 500, y: 700),
+                    ownerPID: 600,
+                    windows: withPopover,
+                    primaryScreenHeight: 982
+                ),
+                "a popover owned by pid 519 never matches pid 600"
+            )
+
+            // Instant click inside target window dissolves even at 0.02 s age.
+            t.expect(
+                FocusDismissPolicy.hidClickDissolves(
+                    elapsed: 2.02,
+                    secondsSinceClick: 0.02,
+                    hasFocusTarget: true,
+                    isTargetFocused: true,
+                    cursorInsideTargetApp: true
+                ),
+                "click inside target app window dissolves immediately"
+            )
+            // Unsettled (< 0.08 s) click outside target app window does NOT
+            // dissolve yet, protecting against an external-monitor browser click
+            // right before macOS switches focus.
+            t.expect(
+                !FocusDismissPolicy.hidClickDissolves(
+                    elapsed: 2.02,
+                    secondsSinceClick: 0.02,
+                    hasFocusTarget: true,
+                    isTargetFocused: true,
+                    cursorInsideTargetApp: false
+                ),
+                "unsettled outside-frame click waits before assuming focus stayed"
+            )
+            // Settled (>= 0.08 s) click while target app is STILL frontmost
+            // dissolves (menu bar, titlebar, or mid-Space-transition click).
+            t.expect(
+                FocusDismissPolicy.hidClickDissolves(
+                    elapsed: 2.10,
+                    secondsSinceClick: 0.10,
+                    hasFocusTarget: true,
+                    isTargetFocused: true,
+                    cursorInsideTargetApp: false
+                ),
+                "settled click while target app remains frontmost dissolves cleanly"
+            )
+            // Settled click after macOS switched focus to another app never dissolves.
+            t.expect(
+                !FocusDismissPolicy.hidClickDissolves(
+                    elapsed: 2.10,
+                    secondsSinceClick: 0.10,
+                    hasFocusTarget: true,
+                    isTargetFocused: false,
+                    cursorInsideTargetApp: false
+                ),
+                "click that switched focus to another app never dissolves"
+            )
+        },
     ]
 
     // MARK: - Fixtures

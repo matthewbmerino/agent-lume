@@ -34,8 +34,15 @@ public enum DisplayTarget: String, Codable, Equatable, CaseIterable {
             // `.window` only reaches the screen selector after `WindowLocator`
             // failed; painting on the display under the pointer is the calmest
             // possible fallback.
-            if let mouseLocation, let hit = frames.firstIndex(where: { $0.contains(mouseLocation) }) {
-                return [hit]
+            if let mouseLocation {
+                if let hit = frames.firstIndex(where: { $0.contains(mouseLocation) }) {
+                    return [hit]
+                }
+                if let hit = frames.firstIndex(where: {
+                    PointerSurfaceLayout.screenContains(mouseLocation, screenFrame: $0)
+                }) {
+                    return [hit]
+                }
             }
             return primaryIndex(frames: frames, mainIndex: mainIndex)
         case .main:
