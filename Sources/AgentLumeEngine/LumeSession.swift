@@ -29,6 +29,9 @@ public final class LumePlaybackController {
     /// dissolving its last 140 ms).
     public var isPlaying: Bool { active != nil }
 
+    /// True when the active cue is actually holding (not downgraded to timed playback).
+    public var isHolding: Bool { active?.isHold == true }
+
     /// Starts `options` immediately, dissolving any cue already on screen.
     ///
     /// - Parameters:
@@ -58,7 +61,8 @@ public final class LumePlaybackController {
         dismissOnInteraction: Bool = false,
         maxHoldSeconds: TimeInterval = 120,
         onComplete: (() -> Void)? = nil,
-        onUnavailable: (() -> Void)? = nil
+        onUnavailable: (() -> Void)? = nil,
+        onFirstFrame: (() -> Void)? = nil
     ) -> Bool {
         supersedeActive()
 
@@ -136,6 +140,7 @@ public final class LumePlaybackController {
             options: effective,
             onComplete: onComplete,
             onUnavailable: onUnavailable,
+            onFirstFrame: onFirstFrame,
             windowTarget: effective.resolvedSurfaces.contains(.window) ? windowTarget : nil,
             focusTarget: focusTarget,
             startedAlreadyFocused: startedAlreadyFocused,
@@ -199,6 +204,15 @@ public final class LumePlaybackController {
     // MARK: Bookkeeping
 
     private func supersedeActive() {
+        // Never stack multiple dissolving GPU overlays on top of each other:
+        // finish any previously dissolving session before dissolving the current one.
+        if !dissolving.isEmpty {
+            let stale = dissolving
+            dissolving.removeAll()
+            for old in stale {
+                old.finishNow()
+            }
+        }
         guard let session = active else { return }
         active = nil
         dissolving.append(session)
@@ -418,6 +432,9 @@ final class PlaybackSession {
     /// Called once when a cue ends without ever presenting a frame, so the host
     /// can record `.unavailable` instead of claiming a glow that never showed.
     private let onUnavailable: (() -> Void)?
+    /// Called once as soon as the first Metal frame is actually presented.
+    private let onFirstFrame: (() -> Void)?
+    private var notifiedFirstFrame = false
     /// The window a `hold` cue is watching, or nil for a plain cue.
     private let focusTarget: WindowLocator.TrackedWindow?
     /// Pointer Ribbon path: dismiss on a real click, never on starting focus.
@@ -436,6 +453,11 @@ final class PlaybackSession {
     private var localClickMonitor: Any?
     /// Display hot-plug rebuild.
     private var screenObserver: NSObjectProtocol?
+    /// Last structural display topology built into `items`, so spurious
+    /// `didChangeScreenParametersNotification` storms (e.g. from `.statusBar`
+    /// window ordering, EDR headroom ramps, or virtual displays) never tear
+    /// down and rebuild identical overlay windows in an infinite loop.
+    private var screenTopology: ScreenTopologyFingerprint
     private var lastFocusCheckAt: CFTimeInterval
     /// Non-nil while a hold is paused for sleep / screen lock.
     private var pausedAt: CFTimeInterval?
@@ -447,6 +469,11 @@ final class PlaybackSession {
 
     private var items: [MetalBorderAura.RenderItem]
     private var timer: Timer?
+    private var displayLinkTargets: [NSObject] = []
+    private var teardownDisplayLinks: (() -> Void)?
+    private var playbackActivity: NSObjectProtocol?
+    private var lastFrameTimes: [CFTimeInterval] = []
+    private var lastTrackTime: CFTimeInterval = 0
     private var fadeStart: CFTimeInterval?
     private var finished = false
     private(set) var presentedFrames = 0
@@ -461,6 +488,7 @@ final class PlaybackSession {
         options: ScreenEdgeGlowActuator.Options,
         onComplete: (() -> Void)?,
         onUnavailable: (() -> Void)? = nil,
+        onFirstFrame: (() -> Void)? = nil,
         windowTarget preResolvedWindowTarget: WindowLocator.TrackedWindow? = nil,
         focusTarget: WindowLocator.TrackedWindow? = nil,
         startedAlreadyFocused: Bool = false,
@@ -498,11 +526,14 @@ final class PlaybackSession {
         self.options = options
         self.environment = environment
         self.items = items
+        self.screenTopology = ScreenTopologyFingerprint.current()
+        self.lastFrameTimes = Array(repeating: start, count: items.count)
         self.windowTarget = windowTarget
         self.startTime = start
         self.duration = playback
         self.onComplete = onComplete
         self.onUnavailable = onUnavailable
+        self.onFirstFrame = onFirstFrame
         self.tracksPointer = options.resolvedSurfaces.contains(.pointer)
         if let windowTarget, windowTarget.isTrackable {
             self.windowTracker = MetalBorderAura.WindowTracker(windowID: windowTarget.windowID)
@@ -547,7 +578,8 @@ final class PlaybackSession {
     }
 
     deinit {
-        timer?.invalidate()
+        stopRenderClock()
+        endPlaybackActivity()
         removeFocusObserver()
         removeClickMonitors()
         removeScreenObserver()
@@ -565,9 +597,35 @@ final class PlaybackSession {
     /// cue, which is exactly what 1.0.3 retried through.
     @discardableResult
     func start() -> Bool {
+        beginPlaybackActivity()
+        lastFrameTimes = Array(repeating: startTime, count: items.count)
         restartTimer()
-        _ = render(alpha: 1, now: startTime)
+        _ = render(indices: Array(items.indices), alpha: 1, now: startTime)
         return true
+    }
+
+    /// Prevents macOS App Nap from coalescing timers or throttling GPU/CPU
+    /// cadence while a background Dock app is animating a Metal cue.
+    private func beginPlaybackActivity() {
+        guard playbackActivity == nil else { return }
+        playbackActivity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Agent Lume Metal playback"
+        )
+    }
+
+    private func endPlaybackActivity() {
+        guard let activity = playbackActivity else { return }
+        playbackActivity = nil
+        ProcessInfo.processInfo.endActivity(activity)
+    }
+
+    private func stopRenderClock() {
+        teardownDisplayLinks?()
+        teardownDisplayLinks = nil
+        displayLinkTargets.removeAll()
+        timer?.invalidate()
+        timer = nil
     }
 
     /// How long a cue may run with zero presented frames before it is declared
@@ -589,7 +647,8 @@ final class PlaybackSession {
     /// that will never arrive.
     func dissolve() {
         guard !finished, fadeStart == nil else { return }
-        guard let timer, timer.isValid, pausedAt == nil else {
+        let hasLiveClock = (teardownDisplayLinks != nil) || (timer?.isValid == true)
+        guard hasLiveClock, pausedAt == nil else {
             finishNow()
             return
         }
@@ -601,8 +660,8 @@ final class PlaybackSession {
     private func abortBeforeStart() {
         guard !finished else { return }
         finished = true
-        timer?.invalidate()
-        timer = nil
+        stopRenderClock()
+        endPlaybackActivity()
         removeFocusObserver()
         removeClickMonitors()
         removeScreenObserver()
@@ -618,8 +677,8 @@ final class PlaybackSession {
     func finishNow() {
         guard !finished else { return }
         finished = true
-        timer?.invalidate()
-        timer = nil
+        stopRenderClock()
+        endPlaybackActivity()
         removeFocusObserver()
         removeClickMonitors()
         removeScreenObserver()
@@ -643,9 +702,13 @@ final class PlaybackSession {
             return
         }
         pausedAt = CACurrentMediaTime()
-        timer?.invalidate()
-        timer = nil
+        stopRenderClock()
+        endPlaybackActivity()
         for item in items {
+            item.revealState.isCancelled = true
+            item.revealState.desiredAlpha = 0
+            item.revealState.revealed = false
+            item.revealState.revealScheduled = false
             item.window.alphaValue = 0
         }
     }
@@ -668,9 +731,14 @@ final class PlaybackSession {
         context.startTime = startTime
         self.pausedAt = nil
         self.lastResumedAt = now
+        for item in items {
+            item.revealState.isCancelled = false
+        }
+        beginPlaybackActivity()
+        lastFrameTimes = Array(repeating: now, count: items.count)
         restartTimer()
         if fadeStart == nil {
-            render(alpha: 1, now: now)
+            render(indices: Array(items.indices), alpha: 1, now: now)
         }
     }
 
@@ -861,6 +929,9 @@ final class PlaybackSession {
     /// attached display instead of resetting.
     private func rebuildAfterScreenChange(now: CFTimeInterval = CACurrentMediaTime()) {
         guard !finished else { return }
+        let currentTopology = ScreenTopologyFingerprint.current()
+        guard currentTopology != screenTopology else { return }
+        screenTopology = currentTopology
         let rebuilt = MetalBorderAura.buildSurfaces(
             environment,
             display: options.display,
@@ -881,15 +952,44 @@ final class PlaybackSession {
         }
         // Paint the replacement surfaces before closing the previous ones so a
         // display-parameter notification never blinks the glow out for a beat.
+        lastFrameTimes = Array(repeating: now, count: items.count)
         restartTimer()
         if let fadeStart {
             let progress = min(max((now - fadeStart) / PlaybackSession.dissolveDuration, 0), 1)
             let alpha = CGFloat(1.0 - MetalBorderAura.smoothstep(0.0, 1.0, progress))
-            render(alpha: alpha, now: now)
+            render(indices: Array(items.indices), alpha: alpha, now: now)
         } else {
-            render(alpha: 1, now: now)
+            render(indices: Array(items.indices), alpha: 1, now: now)
         }
-        MetalBorderAura.closeWindows(previous)
+        closeAfterReveal(previous, waitingOn: items)
+    }
+
+    /// Closes replaced overlay windows the instant the replacement surface
+    /// actually reveals on screen (with a 60 ms safety ceiling), avoiding the
+    /// 1-2 frame black-out blink when `addScheduledHandler` hasn't fired yet.
+    private func closeAfterReveal(
+        _ retired: [MetalBorderAura.RenderItem],
+        waitingOn replacements: [MetalBorderAura.RenderItem]
+    ) {
+        guard !retired.isEmpty else { return }
+        guard let anchor = replacements.first(where: { !$0.revealState.revealed && $0.revealState.revealScheduled }) else {
+            MetalBorderAura.closeWindows(retired)
+            return
+        }
+        var closed = false
+        let finish: () -> Void = {
+            guard !closed else { return }
+            closed = true
+            MetalBorderAura.closeWindows(retired)
+        }
+        let previousCallback = anchor.revealState.onRevealed
+        anchor.revealState.onRevealed = {
+            previousCallback?()
+            finish()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) {
+            finish()
+        }
     }
 
     /// When a `.cursor` / `.window` display-targeted Pointer Ribbon crosses onto
@@ -916,7 +1016,6 @@ final class PlaybackSession {
             PointerSurfaceLayout.screenContains(pointer, screenFrame: $0.frame)
         }) else { return [] }
 
-        let oldCeiling = items.map { $0.maxFramesPerSecond }.max() ?? 60
         let replacement = MetalBorderAura.makePointerRenderItem(
             environment,
             screen: targetScreen,
@@ -927,32 +1026,113 @@ final class PlaybackSession {
             oldItems.append(items.remove(at: index))
         }
         items.append(replacement)
-        let newCeiling = items.map { $0.maxFramesPerSecond }.max() ?? 60
-        if newCeiling != oldCeiling {
-            restartTimer()
-        }
+        // Always re-anchor the display links when a window is replaced so none
+        // stays attached to a retired pointer overlay window.
+        lastFrameTimes = Array(repeating: CACurrentMediaTime(), count: items.count)
+        restartTimer()
         return oldItems
     }
 
     // MARK: Frames
 
+    @available(macOS 14.0, *)
+    private final class SessionDisplayLinkTarget: NSObject {
+        weak var session: PlaybackSession?
+        let surfaceIndex: Int
+        init(session: PlaybackSession, surfaceIndex: Int) {
+            self.session = session
+            self.surfaceIndex = surfaceIndex
+        }
+        @objc func onFrame(_ link: CADisplayLink) {
+            session?.tickSurface(index: surfaceIndex)
+        }
+    }
+
     private func restartTimer() {
-        timer?.invalidate()
+        stopRenderClock()
         let ceiling = items.map { $0.maxFramesPerSecond }.max() ?? 60
         let framesPerSecond = min(max(ceiling, 60), 120)
+        if lastFrameTimes.count != items.count {
+            lastFrameTimes = Array(repeating: CACurrentMediaTime(), count: items.count)
+        }
+
+        if #available(macOS 14.0, *), !items.isEmpty {
+            // One CADisplayLink per surface, so a 120 Hz built-in panel and a
+            // 60 Hz external/virtual display each render at their own native
+            // cadence without cross-display `nextDrawable()` main-thread stalls.
+            var links: [CADisplayLink] = []
+            var targets: [NSObject] = []
+            for index in items.indices {
+                let target = SessionDisplayLinkTarget(session: self, surfaceIndex: index)
+                let link = items[index].window.displayLink(
+                    target: target,
+                    selector: #selector(SessionDisplayLinkTarget.onFrame(_:))
+                )
+                let itemCap = Float(min(max(items[index].maxFramesPerSecond, 60), 120))
+                if environment.lowPowerMode {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+                } else {
+                    link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: itemCap, preferred: itemCap)
+                }
+                link.add(to: .main, forMode: .common)
+                links.append(link)
+                targets.append(target)
+            }
+            displayLinkTargets = targets
+            teardownDisplayLinks = {
+                for link in links {
+                    link.invalidate()
+                }
+            }
+            // Lightweight 50 ms per-surface watchdog: only steps surfaces whose
+            // display link has gone quiet, so healthy displays are never double-driven.
+            let watchdog = Timer(timeInterval: 0.05, repeats: true) { [weak self] timer in
+                guard let self else {
+                    timer.invalidate()
+                    return
+                }
+                self.watchdogTick()
+            }
+            self.timer = watchdog
+            RunLoop.main.add(watchdog, forMode: .common)
+            return
+        }
+
         let timer = Timer(timeInterval: 1.0 / Double(framesPerSecond), repeats: true) { [weak self] timer in
             guard let self else {
                 timer.invalidate()
                 return
             }
-            self.tick()
+            self.tickSurfaces(Array(self.items.indices))
         }
         self.timer = timer
         RunLoop.main.add(timer, forMode: .common)
     }
 
-    private func tick(now: CFTimeInterval = CACurrentMediaTime()) {
+    private func watchdogTick(now: CFTimeInterval = CACurrentMediaTime()) {
         guard !finished else { return }
+        if items.isEmpty {
+            tickSurfaces([], now: now)
+            return
+        }
+        let stalled = items.indices.filter { index in
+            let last = index < lastFrameTimes.count ? lastFrameTimes[index] : 0
+            return now - last >= 0.08
+        }
+        guard !stalled.isEmpty else { return }
+        tickSurfaces(stalled, now: now)
+    }
+
+    private func tickSurface(index: Int, now: CFTimeInterval = CACurrentMediaTime()) {
+        guard !finished else { return }
+        tickSurfaces([index], now: now)
+    }
+
+    private func tickSurfaces(_ indices: [Int], now: CFTimeInterval = CACurrentMediaTime()) {
+        guard !finished else { return }
+        for index in indices where lastFrameTimes.indices.contains(index) {
+            lastFrameTimes[index] = now
+        }
         // A dissolving cue is already ending; it must never also be judged
         // "never painted", or a superseded cue's verdict would land on top of the
         // cue that replaced it.
@@ -963,7 +1143,7 @@ final class PlaybackSession {
                 return
             }
             let alpha = CGFloat(1.0 - MetalBorderAura.smoothstep(0.0, 1.0, progress))
-            render(alpha: alpha, now: now)
+            render(indices: indices, alpha: alpha, now: now)
             return
         }
         // A cold CAMetalLayer can miss its first drawable or two. Declaring the
@@ -1006,32 +1186,50 @@ final class PlaybackSession {
             }
             return
         }
-        render(alpha: 1, now: now)
+        render(indices: indices, alpha: 1, now: now)
     }
 
     @discardableResult
-    private func render(alpha: CGFloat, now: CFTimeInterval) -> Int {
+    private func render(indices: [Int], alpha: CGFloat, now: CFTimeInterval) -> Int {
         // Read Reduce Motion live, not the cached startup value: toggling it
         // mid-hold must calm a moving ribbon on the very next frame.
         context.reduceMotion = OverlayEtiquette.liveReduceMotion()
         var retiredPointerItems: [MetalBorderAura.RenderItem] = []
-        if tracksPointer {
-            if fadeStart == nil {
-                retiredPointerItems = migratePointerDisplayIfNeeded()
+        var drawIndices = indices
+        let shouldStepTrackers = (now - lastTrackTime) >= 0.001 || lastTrackTime == 0
+        if shouldStepTrackers {
+            lastTrackTime = now
+            if tracksPointer {
+                if fadeStart == nil {
+                    retiredPointerItems = migratePointerDisplayIfNeeded()
+                    if !retiredPointerItems.isEmpty {
+                        // A pointer migration mutated `items` (and restarted links);
+                        // ensure the newly appended pointer item paints immediately.
+                        drawIndices = Array(items.indices)
+                    }
+                }
+                tracker.update(items: &items, now: now, reduceMotion: context.reduceMotion)
             }
-            tracker.update(items: &items, now: now, reduceMotion: context.reduceMotion)
+            windowTracker?.update(items: &items, now: now)
         }
-        windowTracker?.update(items: &items, now: now)
         var presented = 0
-        for item in items {
-            if MetalBorderAura.drawFrame(item, context: context, now: now, alpha: alpha) {
+        for index in drawIndices where items.indices.contains(index) {
+            if MetalBorderAura.drawFrame(items[index], context: context, now: now, alpha: alpha) {
                 presented += 1
             }
         }
         if !retiredPointerItems.isEmpty {
-            MetalBorderAura.closeWindows(retiredPointerItems)
+            let newPointerItems = items.filter {
+                MetalAuraLayout.mode(forNotchScale: $0.notchScale) == .pointer
+            }
+            closeAfterReveal(retiredPointerItems, waitingOn: newPointerItems)
         }
+        let wasZero = (presentedFrames == 0)
         presentedFrames += presented
+        if wasZero && presentedFrames > 0 && !notifiedFirstFrame {
+            notifiedFirstFrame = true
+            onFirstFrame?()
+        }
         return presented
     }
 }

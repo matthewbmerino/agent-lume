@@ -660,5 +660,41 @@ extension TestSpec {
             t.equal(yieldCount, 1, "no second yield")
             t.expect(!FileManager.default.fileExists(atPath: leaseURL.path), "the claimed lease is released again")
         },
+
+        TestCase("screenTopologyFingerprintEquality") { t in
+            let builtin = ScreenTopologyFingerprint.DisplayEntry(
+                displayID: 1,
+                frame: CGRect(x: 0, y: 0, width: 1512, height: 982),
+                backingScaleFactor: 2,
+                safeAreaTop: 32,
+                auxiliaryTopLeft: CGRect(x: 0, y: 950, width: 663.5, height: 32),
+                auxiliaryTopRight: CGRect(x: 848.5, y: 950, width: 663.5, height: 32)
+            )
+            let external = ScreenTopologyFingerprint.DisplayEntry(
+                displayID: 2,
+                frame: CGRect(x: -2304, y: -1440, width: 2304, height: 1440),
+                backingScaleFactor: 2,
+                safeAreaTop: 0,
+                auxiliaryTopLeft: nil,
+                auxiliaryTopRight: nil
+            )
+            let a = ScreenTopologyFingerprint(displays: [builtin, external])
+            let same = ScreenTopologyFingerprint(displays: [builtin, external])
+            t.equal(a, same, "identical display topology stays equal (spurious notifications ignored)")
+
+            var resized = builtin
+            resized.frame = CGRect(x: 0, y: 0, width: 1728, height: 1117)
+            t.expect(a != ScreenTopologyFingerprint(displays: [resized, external]), "resolution change triggers rebuild")
+
+            var rescaled = builtin
+            rescaled.backingScaleFactor = 1
+            t.expect(a != ScreenTopologyFingerprint(displays: [rescaled, external]), "scale change triggers rebuild")
+
+            var notchGone = builtin
+            notchGone.safeAreaTop = 0
+            t.expect(a != ScreenTopologyFingerprint(displays: [notchGone, external]), "notch safe-area change triggers rebuild")
+
+            t.expect(a != ScreenTopologyFingerprint(displays: [builtin]), "display unplug triggers rebuild")
+        },
     ]
 }

@@ -482,6 +482,65 @@ public struct DisplayProfile: Equatable {
         }
         return primary.frame.width / primary.frame.height
     }
+}
+
+// MARK: - Screen topology fingerprint
+
+/// Structural display geometry used to decide whether `didChangeScreenParametersNotification`
+/// actually represents a display hot-plug, resolution change, scale change, or
+/// notch change — versus a spurious macOS notification from EDR ramping, menu
+/// bar / status-bar window ordering, or virtual-display telemetry.
+public struct ScreenTopologyFingerprint: Equatable {
+    public struct DisplayEntry: Equatable {
+        public var displayID: UInt32
+        public var frame: CGRect
+        public var backingScaleFactor: CGFloat
+        public var safeAreaTop: CGFloat
+        public var auxiliaryTopLeft: CGRect?
+        public var auxiliaryTopRight: CGRect?
+
+        public init(
+            displayID: UInt32,
+            frame: CGRect,
+            backingScaleFactor: CGFloat,
+            safeAreaTop: CGFloat,
+            auxiliaryTopLeft: CGRect?,
+            auxiliaryTopRight: CGRect?
+        ) {
+            self.displayID = displayID
+            self.frame = frame
+            self.backingScaleFactor = backingScaleFactor
+            self.safeAreaTop = safeAreaTop
+            self.auxiliaryTopLeft = auxiliaryTopLeft
+            self.auxiliaryTopRight = auxiliaryTopRight
+        }
+    }
+
+    public var displays: [DisplayEntry]
+
+    public init(displays: [DisplayEntry]) {
+        self.displays = displays
+    }
+
+    /// Captures the live structural topology on the main thread.
+    public static func current(screens: [NSScreen] = NSScreen.screens) -> ScreenTopologyFingerprint {
+        ScreenTopologyFingerprint(
+            displays: screens.map { screen in
+                let displayID = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? 0
+                return DisplayEntry(
+                    displayID: displayID,
+                    frame: screen.frame,
+                    backingScaleFactor: screen.backingScaleFactor,
+                    safeAreaTop: screen.safeAreaInsets.top,
+                    auxiliaryTopLeft: screen.auxiliaryTopLeftArea,
+                    auxiliaryTopRight: screen.auxiliaryTopRightArea
+                )
+            }
+        )
+    }
+}
+
+extension DisplayProfile {
 
     // MARK: - Optics
 

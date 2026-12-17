@@ -170,10 +170,23 @@ public struct PointerTrailBuffer {
 enum MetalBorderAura {
     // MARK: - Per-surface state
 
+    /// Main-thread-owned reveal state for one overlay window so an in-flight
+    /// `cmdBuf.addScheduledHandler` can never pop a dissolving, paused, or
+    /// closed window back to alpha 1.0, and rapid 120 Hz frames never stack
+    /// duplicate reveal closures before the first frame schedules.
+    final class RevealState {
+        var isCancelled = false
+        var revealed = false
+        var revealScheduled = false
+        var desiredAlpha: CGFloat = 0
+        var onRevealed: (() -> Void)?
+    }
+
     struct RenderItem {
         let window: NSWindow
         let layer: CAMetalLayer
         let pipeline: MTLRenderPipelineState
+        let revealState = RevealState()
         /// Bezel glass corner radius, or 0 for a pointer surface (the pointer
         /// trail now carries its own geometry in `pointerTrail`).
         var cornerRadiusPx: Float
@@ -429,7 +442,7 @@ enum MetalBorderAura {
                 float front = t * 180.0;
                 float pour = smoothstep(earDist - 18.0, earDist + 10.0, front);
                 float df = (earDist - front) / 14.0;
-                pourCrest = exp(-(df * df)) * (1.0 - smoothstep(0.55, 0.95, t));
+                pourCrest = exp(-(df * df)) * smoothstep(0.0, 0.08, t) * (1.0 - smoothstep(0.55, 0.95, t)) * envOut;
                 envIn = smoothstep(0.0, 0.14, t);
                 styleEnvelope *= pour;
             }
@@ -1780,6 +1793,25 @@ enum MetalBorderAura {
         view.layer = metalLayer
         view.wantsLayer = true
         window.contentView = view
+        // Sync layer bounds & drawableSize to the actual integer-snapped window
+        // content bounds (e.g. a fractional 305 pt notch window that AppKit
+        // snaps to 306 pt) so Metal never stretches the texture across pixels.
+        let actualBounds = view.bounds
+        metalLayer.frame = actualBounds
+        metalLayer.drawableSize = CGSize(
+            width: actualBounds.width * profile.backingScaleFactor,
+            height: actualBounds.height * profile.backingScaleFactor
+        )
+        // If AppKit snapped a fractional notch window asymmetrically, adjust
+        // the shader's local notch center offset so the halo stays pixel-locked
+        // to the physical camera housing.
+        var resolvedNotchVector = notchVector ?? profile.notch.uniformVector
+        if surface == .notch {
+            let midXDeltaPt = frame.midX - window.frame.midX
+            if abs(midXDeltaPt) > 0.001 {
+                resolvedNotchVector.x += Float(midXDeltaPt * profile.backingScaleFactor)
+            }
+        }
         window.orderFrontRegardless()
 
         return RenderItem(
@@ -1787,7 +1819,7 @@ enum MetalBorderAura {
             layer: metalLayer,
             pipeline: pipeline,
             cornerRadiusPx: cornerRadiusOverride ?? profile.cornerRadiusPx,
-            notchVector: notchVector ?? profile.notch.uniformVector,
+            notchVector: resolvedNotchVector,
             notchScale: notchScale,
             edrHeadroom: useEDR ? profile.edrHeadroom : 1.0,
             colorCount: environment.colorCount,
@@ -2020,7 +2052,12 @@ enum MetalBorderAura {
         // fade-out must always land, even when no drawable arrives.
         guard let drawable = item.layer.nextDrawable(),
               let cmdBuf = context.queue.makeCommandBuffer() else {
-            if alpha == 0 { item.window.alphaValue = 0 }
+            if alpha <= 0 {
+                item.revealState.desiredAlpha = 0
+                item.revealState.revealed = false
+                item.revealState.revealScheduled = false
+                item.window.alphaValue = 0
+            }
             return false
         }
 
@@ -2032,10 +2069,14 @@ enum MetalBorderAura {
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
 
         guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: pass) else {
-            if alpha == 0 { item.window.alphaValue = 0 }
+            if alpha <= 0 {
+                item.revealState.desiredAlpha = 0
+                item.revealState.revealed = false
+                item.revealState.revealScheduled = false
+                item.window.alphaValue = 0
+            }
             return false
         }
-        item.window.alphaValue = alpha
 
         let colors = context.palette(mix)
         // During the approval morph the shader takes over the choreography:
@@ -2077,8 +2118,41 @@ enum MetalBorderAura {
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
 
+        let reveal = item.revealState
+        reveal.desiredAlpha = alpha
+        if alpha <= 0 {
+            reveal.revealed = false
+            reveal.revealScheduled = false
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+            item.window.alphaValue = 0
+            return true
+        }
+
+        if !reveal.revealed && !reveal.revealScheduled {
+            reveal.isCancelled = false
+            reveal.revealScheduled = true
+            let window = item.window
+            cmdBuf.addScheduledHandler { _ in
+                DispatchQueue.main.async {
+                    reveal.revealScheduled = false
+                    let onRevealed = reveal.onRevealed
+                    reveal.onRevealed = nil
+                    guard !reveal.isCancelled, window.isVisible, reveal.desiredAlpha > 0 else {
+                        onRevealed?()
+                        return
+                    }
+                    reveal.revealed = true
+                    window.alphaValue = reveal.desiredAlpha
+                    onRevealed?()
+                }
+            }
+        }
         cmdBuf.present(drawable)
         cmdBuf.commit()
+        if reveal.revealed {
+            item.window.alphaValue = alpha
+        }
         return true
     }
 
@@ -2127,6 +2201,7 @@ enum MetalBorderAura {
         private(set) var presentedFrames = 0
         /// Set by the main-thread screen-parameters observer, consumed by the ticks.
         private var needsRebuild = false
+        private var screenTopology = ScreenTopologyFingerprint.current()
 
         private var watchdog: Timer?
         /// Keeps display-link targets alive for the loop's lifetime (macOS 14+).
@@ -2245,6 +2320,9 @@ enum MetalBorderAura {
         private func rebuildIfNeeded() {
             guard needsRebuild else { return }
             needsRebuild = false
+            let currentTopology = ScreenTopologyFingerprint.current()
+            guard currentTopology != screenTopology else { return }
+            screenTopology = currentTopology
             guard let rebuildItems else { return }
 
             teardownLinks?()
@@ -2477,6 +2555,13 @@ enum MetalBorderAura {
     /// the blocking loop, its hot-plug rebuild and the playback controller.
     static func closeWindows(_ items: [RenderItem]) {
         for item in items {
+            item.revealState.isCancelled = true
+            item.revealState.desiredAlpha = 0
+            item.revealState.revealed = false
+            item.revealState.revealScheduled = false
+            let pending = item.revealState.onRevealed
+            item.revealState.onRevealed = nil
+            pending?()
             item.window.alphaValue = 0
             item.window.orderOut(nil)
             item.window.contentView = nil
@@ -2504,6 +2589,7 @@ enum MetalBorderAura {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
+        window.animationBehavior = .none
         window.ignoresMouseEvents = true
         window.level = level
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]

@@ -513,6 +513,7 @@ public final class ScreenEdgeGlowActuator {
         window.isOpaque = false
         window.backgroundColor = .clear
         window.hasShadow = false
+        window.animationBehavior = .none
         window.ignoresMouseEvents = true
         window.level = .statusBar
         window.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
